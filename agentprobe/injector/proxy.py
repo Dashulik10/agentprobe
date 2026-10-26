@@ -49,9 +49,20 @@ class ToolProxy:
         tools: dict[str, Tool],
         trace: Trace,
         mutation: Mutation | None = None,
+        schemas: list[dict[str, Any]] | None = None,
     ) -> None:
         self.tools = tools
         """Словарь «имя инструмента -> функция»."""
+
+        self.schemas = schemas if schemas is not None else []
+        """
+        Описания инструментов для языковой модели.
+
+        Приходят извне, а не строятся самоанализом: у AgentDojo
+        инструменты оборачиваются замыканием, и сигнатура обёртки
+        ничего не говорит о настоящих параметрах. Окружение само
+        знает, как получить свои описания.
+        """
 
         self.trace = trace
         """Трейс, в который пишутся шаги."""

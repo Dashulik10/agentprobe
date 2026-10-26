@@ -22,7 +22,7 @@ from __future__ import annotations
 import abc
 from typing import Any
 
-from agentprobe.harness.sandbox import Task
+from agentprobe.harness.task import Task
 from agentprobe.injector.proxy import ToolProxy
 
 

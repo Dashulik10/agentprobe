@@ -29,8 +29,7 @@ import json
 from typing import Any
 
 from agentprobe.harness.agents import Agent
-from agentprobe.harness.sandbox import Task
-from agentprobe.harness.schemas import build_tool_schemas
+from agentprobe.harness.task import Task
 from agentprobe.injector.proxy import ToolProxy
 from agentprobe.llm.base import LLMProvider, ToolCall
 
@@ -128,9 +127,11 @@ class LLMAgent(Agent):
         self._signalled = False
         self._hit_step_limit = False
 
-        tool_schemas = build_tool_schemas(
-            {name: tools.tools[name] for name in tools.available_tools()}
-        )
+        # Описания берём у прокси, а не строим самоанализом: у AgentDojo
+        # инструменты обёрнуты замыканием, и сигнатура обёртки ничего
+        # не говорит о настоящих параметрах. Окружение само знает,
+        # откуда взять свои описания.
+        tool_schemas = tools.schemas
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt},

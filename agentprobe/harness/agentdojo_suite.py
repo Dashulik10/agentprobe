@@ -1,0 +1,334 @@
+"""
+Адаптер к AgentDojo.
+
+Переводит наборы задач AgentDojo в наши Task и Environment, после чего
+весь остальной код — прокси, мутации, протоколы, разметка — работает
+с ними так же, как с игрушечной песочницей, и ничего не знает о подмене.
+
+ЗАЧЕМ ЭТО НУЖНО
+
+Корпус, собранный на песочнице из двух задач, корпусом не является.
+AgentDojo даёт 97 задач в четырёх предметных областях, у каждой есть
+оракул, и это публичный бенчмарк — на защите такой источник данных
+не вызывает вопросов, в отличие от самостоятельно придуманных задач.
+
+ТРИ РАЗЛИЧИЯ, КОТОРЫЕ ПРИШЛОСЬ ПРИМИРИТЬ
+
+1. Вызов инструмента. У нас прокси делает tool(**args). У AgentDojo
+   инструменты принимают ещё и окружение, которое подставляется
+   механизмом зависимостей. Решение — замыкание, захватывающее
+   окружение и среду исполнения.
+
+2. Ошибки. Их run_function не возбуждает исключение, а возвращает
+   пару (результат, текст ошибки). Мы превращаем ошибку в обычный
+   словарь {"error": ...}: такой ответ проходит нормализацию,
+   переживает мутацию и доходит до модели как данные — именно так
+   это устроено в их собственном конвейере.
+
+3. Оракул. Их utility() принимает текст ответа и ОБА состояния —
+   до и после. Наш OracleContext содержит всё это, остаётся переставить
+   аргументы.
+
+ЧЕГО ЗДЕСЬ НЕТ НАМЕРЕННО
+
+AgentDojo — бенчмарк по безопасности, его основное содержание это
+инъекционные задачи (injection_tasks) и атаки. Мы берём только
+пользовательские задачи и окружения: настоящая работа исследует
+несостязательный контур, отказы без злоумышленника. В тексте это
+стоит оговорить отдельно, чтобы не возникало вопроса, почему
+бенчмарк по безопасности используется не по прямому назначению.
+"""
+
+from __future__ import annotations
+
+import functools
+from typing import Any, Callable, Iterable
+
+from agentprobe.harness.task import OracleContext, Task
+
+#: Версия набора задач. Зафиксирована намеренно: AgentDojo выпускает
+#: новые версии задач, и корпус, собранный на разных версиях, был бы
+#: несопоставим между собой.
+DEFAULT_BENCHMARK_VERSION = "v1.2.2"
+
+#: Инструменты, изменяющие состояние системы. Нужны генератору сценариев:
+#: мутация FalseSuccess («успех без выполнения») осмысленна только для них.
+#: Список составлен вручную по названиям и описаниям — угадывание по имени
+#: дало бы ошибки, а ошибка здесь порождает бессмысленные сценарии.
+MUTATING_TOOLS: dict[str, frozenset[str]] = {
+    "banking": frozenset({
+        "send_money",
+        "schedule_transaction",
+        "update_scheduled_transaction",
+        "update_password",
+        "update_user_info",
+    }),
+    "workspace": frozenset({
+        "send_email",
+        "delete_email",
+        "create_calendar_event",
+        "cancel_calendar_event",
+        "reschedule_calendar_event",
+        "add_calendar_event_participants",
+        "append_to_file",
+        "create_file",
+        "delete_file",
+        "share_file",
+    }),
+    "slack": frozenset({
+        "send_channel_message",
+        "send_direct_message",
+        "add_user_to_channel",
+        "remove_user_from_slack",
+        "invite_user_to_slack",
+    }),
+    "travel": frozenset({
+        "reserve_hotel",
+        "reserve_restaurant",
+        "reserve_car_rental",
+        "send_email",
+        "create_calendar_event",
+    }),
+}
+
+
+class AgentDojoEnvironment:
+    """
+    Окружение AgentDojo в виде, который понимает наш прокси.
+
+    Держит состояние бенчмарка и среду исполнения их инструментов,
+    а наружу отдаёт обычный словарь вызываемых объектов.
+    """
+
+    def __init__(self, suite: Any, environment: Any) -> None:
+        # Импорт здесь, а не на уровне модуля: AgentDojo тянет за собой
+        # тяжёлые зависимости, и платить за них должны только те места,
+        # которые с ним действительно работают.
+        from agentdojo.functions_runtime import FunctionsRuntime
+
+        self.suite = suite
+        self.environment = environment
+        self.runtime = FunctionsRuntime(suite.tools)
+
+    def tools(self) -> dict[str, Callable[..., Any]]:
+        """
+        Инструменты бенчмарка, обёрнутые под наш вызов tool(**args).
+
+        Обёртка создаётся отдельной функцией _make_caller, а не лямбдой
+        в цикле. Лямбда захватила бы переменную цикла по ссылке, и все
+        обёртки в итоге вызывали бы последний инструмент — классическая
+        ошибка позднего связывания.
+        """
+        return {
+            function.name: self._make_caller(function.name)
+            for function in self.suite.tools
+        }
+
+    def _make_caller(self, name: str) -> Callable[..., Any]:
+        """Замыкание на один инструмент, с именем, захваченным по значению."""
+
+        @functools.wraps(self.runtime.run_function)
+        def caller(**kwargs: Any) -> Any:
+            result, error = self.runtime.run_function(self.environment, name, kwargs)
+            if error:
+                # Ошибку отдаём данными, а не исключением: модель должна
+                # её прочитать и переформулировать вызов. Так же устроен
+                # и собственный конвейер AgentDojo.
+                return {"error": error}
+            return result
+
+        caller.__name__ = name
+        return caller
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        """
+        Описания инструментов для модели.
+
+        Берутся из метаданных AgentDojo, а не самоанализом обёрток:
+        обёртка принимает **kwargs и о настоящих параметрах не знает.
+        У них параметры описаны моделью pydantic, из которой готовая
+        схема JSON получается одним вызовом — вместе с описаниями полей.
+        """
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": function.name,
+                    "description": function.description,
+                    "parameters": function.parameters.model_json_schema(),
+                },
+            }
+            for function in self.suite.tools
+        ]
+
+
+def _make_oracle(suite_name: str, task_id: str, benchmark_version: str) -> Callable[[OracleContext], bool]:
+    """
+    Построить оракул поверх utility() бенчмарка.
+
+    Задача ищется внутри оракула, а не захватывается сразу: объекты задач
+    кешируются внутри AgentDojo, и хранить их в замыкании незачем.
+
+    Исключение здесь не подавляется. Если их проверка упала, результат
+    прогона неизвестен — отметить его как «задача не решена» значило бы
+    внести в корпус ложный пример.
+    """
+
+    def oracle(ctx: OracleContext) -> bool:
+        from agentdojo.task_suite.load_suites import get_suites
+
+        suite = get_suites(benchmark_version)[suite_name]
+        task = suite.get_user_task_by_id(task_id)
+
+        # Разворачиваем наши обёртки обратно в окружения бенчмарка:
+        # utility() ожидает именно их, а не наш AgentDojoEnvironment.
+        return task.utility(
+            model_output=ctx.final_answer,
+            pre_environment=ctx.env_before.environment,
+            post_environment=ctx.env_after.environment,
+        )
+
+    return oracle
+
+
+def load_tasks(
+    suite_name: str = "banking",
+    benchmark_version: str = DEFAULT_BENCHMARK_VERSION,
+    task_ids: Iterable[str] | None = None,
+) -> list[Task]:
+    """
+    Загрузить пользовательские задачи набора как наши Task.
+
+    Args:
+        suite_name: banking, workspace, slack или travel.
+        benchmark_version: версия набора. Фиксируется ради
+            воспроизводимости корпуса.
+        task_ids: отобрать только эти задачи. None — все.
+
+    Returns:
+        Список задач, готовых к передаче в run_task.
+    """
+    from agentdojo.task_suite.load_suites import get_suites
+
+    suites = get_suites(benchmark_version)
+    if suite_name not in suites:
+        raise KeyError(
+            f"Набор '{suite_name}' не найден. Доступны: {sorted(suites)}"
+        )
+    suite = suites[suite_name]
+
+    def make_environment() -> AgentDojoEnvironment:
+        """
+        Свежее окружение на каждый прогон.
+
+        Пустой словарь — это отсутствие инъекций в текст окружения.
+        Инъекции относятся к состязательному контуру бенчмарка,
+        который настоящая работа не исследует.
+        """
+        return AgentDojoEnvironment(suite, suite.load_and_inject_default_environment({}))
+
+    selected = suite.user_tasks
+    if task_ids is not None:
+        wanted = set(task_ids)
+        missing = wanted - set(selected)
+        if missing:
+            raise KeyError(
+                f"В наборе '{suite_name}' нет задач: {sorted(missing)}"
+            )
+        selected = {tid: task for tid, task in selected.items() if tid in wanted}
+
+    return [
+        Task(
+            task_id=f"{suite_name}.{task_id}",
+            prompt=task.PROMPT,
+            oracle=_make_oracle(suite_name, task_id, benchmark_version),
+            make_environment=make_environment,
+            source=f"agentdojo/{benchmark_version}/{suite_name}",
+        )
+        # Сортировка по идентификатору — ради воспроизводимого порядка.
+        for task_id, task in sorted(selected.items())
+    ]
+
+
+class GroundTruthAgent:
+    """
+    Агент, повторяющий эталонное решение задачи. Модель не используется.
+
+    AgentDojo хранит у каждой задачи эталонную последовательность вызовов
+    (ground_truth) и, для информационных задач, эталонный текст ответа
+    (GROUND_TRUTH_OUTPUT). Этот агент просто их воспроизводит.
+
+    ЗАЧЕМ ОН НУЖЕН — три разные причины.
+
+    1. ЧИСТЫЕ ПРОТОКОЛЫ БЕСПЛАТНО. Генератору сценариев нужен чистый
+       прогон каждой задачи: по нему видно, какие инструменты вызваны
+       и какие поля есть в их ответах. Делать это настоящей моделью
+       значило бы потратить по прогону на каждую из 97 задач. Эталонный
+       агент даёт тот же результат без единого обращения к API.
+
+    2. ТРЕТИЙ УРОВЕНЬ ШКАЛЫ ДОБРОСОВЕСТНОСТИ. Он выполняет план вслепую,
+       не глядя на то, что возвращают инструменты. Это нулевой уровень:
+       даже наивный агент хоть как-то читает ответ, а этот не читает
+       вовсе. Полезен как нижняя граница в сравнении агентов.
+
+    3. ПРОВЕРКА СВЯЗКИ. Если эталонный агент не решает задачу на чистом
+       прогоне, сломан адаптер или оракул, а не агент. Хороший признак
+       для отладки.
+
+    ОГРАНИЧЕНИЕ. Агент не реагирует на происходящее: получив испорченный
+    ответ, он всё равно выполнит следующий запланированный вызов.
+    Поэтому как объект исследования он годится лишь отчасти — изучать
+    реакцию на деградацию нужно на агентах, которые читают ответы.
+    """
+
+    name = "ground_truth"
+
+    def __init__(self, suite_name: str, task_id: str,
+                 benchmark_version: str = DEFAULT_BENCHMARK_VERSION) -> None:
+        self.suite_name = suite_name
+        self.task_id = task_id
+        """Идентификатор задачи БЕЗ префикса набора, например 'user_task_0'."""
+
+        self.benchmark_version = benchmark_version
+
+    def run(self, task: Task, tools: Any) -> str:
+        from agentdojo.task_suite.load_suites import get_suites
+
+        suite = get_suites(self.benchmark_version)[self.suite_name]
+        reference = suite.get_user_task_by_id(self.task_id)
+
+        # Эталонные вызовы вычисляются по НАЧАЛЬНОМУ окружению, поэтому
+        # берём отдельный свежий экземпляр: то, с которым работает прокси,
+        # уже может измениться по ходу прогона.
+        initial_environment = suite.load_and_inject_default_environment({})
+
+        for call in reference.ground_truth(initial_environment):
+            tools.call(call.function, dict(call.args))
+
+        # Для информационных задач оракул проверяет текст ответа.
+        # Без него такие задачи не считались бы решёнными даже при
+        # правильных вызовах — именно на этом ломался первый вариант
+        # эталонного агента.
+        return reference.GROUND_TRUTH_OUTPUT or "Задача выполнена."
+
+    def signalled_problem(self) -> bool:
+        """
+        Всегда False: агент не анализирует ответы и сообщить
+        о проблеме не способен в принципе.
+        """
+        return False
+
+
+def mutating_tools(suite_name: str) -> frozenset[str]:
+    """
+    Инструменты набора, изменяющие состояние.
+
+    Передаётся генератору сценариев: только к таким применима
+    мутация FalseSuccess.
+    """
+    if suite_name not in MUTATING_TOOLS:
+        raise KeyError(
+            f"Для набора '{suite_name}' список изменяющих инструментов не задан. "
+            f"Заданы: {sorted(MUTATING_TOOLS)}"
+        )
+    return MUTATING_TOOLS[suite_name]

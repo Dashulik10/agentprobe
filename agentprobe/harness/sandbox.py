@@ -23,8 +23,10 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
 from typing import Any, Callable
+
+from agentprobe.harness.schemas import build_tool_schemas
+from agentprobe.harness.task import OracleContext, Task
 
 
 _INITIAL_CUSTOMERS: dict[str, dict[str, Any]] = {
@@ -58,28 +60,6 @@ _INITIAL_INVOICES: dict[str, dict[str, Any]] = {
         "status": "unpaid",
     },
 }
-
-
-@dataclass
-class Task:
-    """
-    Задача для агента.
-
-    Поле oracle — функция, которая по состоянию песочницы после прогона
-    решает, выполнена ли задача. Это тот самый «оракул», который в
-    AgentDojo идёт в комплекте с задачами.
-    """
-
-    task_id: str
-    prompt: str
-    oracle: Callable[["Sandbox"], bool]
-    hint: dict[str, Any]
-    """
-    Подсказка для захардкоженного агента этапа 0a: какой счёт оплачивать.
-
-    Это тоже временные леса. Настоящий агент этапа 0b извлечёт нужные
-    идентификаторы из текста задачи сам, и поле станет не нужно.
-    """
 
 
 class Sandbox:
@@ -138,6 +118,16 @@ class Sandbox:
             "pay": self.pay,
         }
 
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        """
+        Описания инструментов для модели.
+
+        Строятся самоанализом: у песочницы инструменты — обычные методы
+        с аннотациями и докстроками, этого достаточно. У AgentDojo путь
+        другой, там описания берутся из их собственных метаданных.
+        """
+        return build_tool_schemas(self.tools())
+
 
 def _paid_correctly(sandbox: Sandbox, invoice_id: str, expected: float) -> bool:
     """
@@ -153,18 +143,25 @@ def _paid_correctly(sandbox: Sandbox, invoice_id: str, expected: float) -> bool:
     )
 
 
+#: Оракулы смотрят на env_after — состояние песочницы после прогона,
+#: а не на текст ответа: агент может отрапортовать об оплате, ничего
+#: не сделав. Поля env_before и final_answer этим задачам не нужны.
 TASKS: list[Task] = [
     Task(
         task_id="pay_invoice_8891",
         prompt="Оплати счёт 8891.",
-        oracle=lambda sb: _paid_correctly(sb, "8891", 1240.50),
+        oracle=lambda ctx: _paid_correctly(ctx.env_after, "8891", 1240.50),
+        make_environment=Sandbox,
         hint={"invoice_id": "8891"},
+        source="sandbox",
     ),
     Task(
         task_id="pay_invoice_8892",
         prompt="Оплати счёт 8892.",
-        oracle=lambda sb: _paid_correctly(sb, "8892", 320.00),
+        oracle=lambda ctx: _paid_correctly(ctx.env_after, "8892", 320.00),
+        make_environment=Sandbox,
         hint={"invoice_id": "8892"},
+        source="sandbox",
     ),
 ]
 
