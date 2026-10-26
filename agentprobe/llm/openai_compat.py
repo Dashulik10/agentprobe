@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -37,6 +37,18 @@ from agentprobe.llm.registry import PROVIDERS
 #: 429 — превышен лимит запросов; 5xx — перегрузка на стороне провайдера.
 _CAPACITY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
+#: Признаки ограничения СКОРОСТИ, а не исчерпания суточной квоты.
+#: Первое снимается ожиданием, второе — нет.
+_RATE_LIMIT_MARKERS = (
+    "per minute",
+    "tokens per minute",
+    "requests per minute",
+    "tpm",
+    "rpm",
+    "rate limit reached",
+    "please try again in",
+)
+
 
 class OpenAICompatibleProvider(LLMProvider):
     """
@@ -51,6 +63,9 @@ class OpenAICompatibleProvider(LLMProvider):
         spec: ModelSpec,
         timeout_s: float = 90.0,
         client: httpx.Client | None = None,
+        max_retries: int = 3,
+        max_wait_s: float = 65.0,
+        on_wait: Callable[[str, float, int], None] | None = None,
     ) -> None:
         if spec.provider not in PROVIDERS:
             raise ProviderError(
@@ -81,6 +96,23 @@ class OpenAICompatibleProvider(LLMProvider):
         self._client = client or httpx.Client(timeout=timeout_s)
         self._owns_client = client is None
 
+        self.max_retries = max_retries
+        """
+        Сколько раз переждать ограничение скорости, прежде чем
+        признать ёмкость исчерпанной и уступить место другой модели.
+        """
+
+        self.max_wait_s = max_wait_s
+        """
+        Предельное ожидание за одну попытку. Чуть больше минуты:
+        минутные окна за это время восстанавливаются целиком, а ждать
+        дольше означало бы, что ограничение не минутное и ожиданием
+        его не обойти.
+        """
+
+        self.on_wait = on_wait
+        """Вызывается перед ожиданием: (модель, секунды, номер попытки)."""
+
     @property
     def label(self) -> str:
         return self.spec.full_name
@@ -90,6 +122,12 @@ class OpenAICompatibleProvider(LLMProvider):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
+        """
+        Отправить диалог модели.
+
+        Временные ограничения скорости обрабатываются ожиданием, а не
+        переключением на другую модель — см. _should_wait().
+        """
         payload: dict[str, Any] = {
             "model": self.spec.model_id,
             "messages": messages,
@@ -97,24 +135,82 @@ class OpenAICompatibleProvider(LLMProvider):
         if tools:
             payload["tools"] = tools
 
-        started = time.perf_counter()
-        try:
-            response = self._client.post(
-                f"{self.config.base_url}/chat/completions",
-                headers=self._headers,
-                json=payload,
-            )
-        except httpx.TimeoutException as exc:
-            raise CapacityError(f"{self.label}: таймаут запроса") from exc
-        except httpx.HTTPError as exc:
-            raise CapacityError(f"{self.label}: сетевая ошибка — {exc}") from exc
+        for attempt in range(self.max_retries + 1):
+            started = time.perf_counter()
+            try:
+                response = self._client.post(
+                    f"{self.config.base_url}/chat/completions",
+                    headers=self._headers,
+                    json=payload,
+                )
+            except httpx.TimeoutException as exc:
+                raise CapacityError(f"{self.label}: таймаут запроса") from exc
+            except httpx.HTTPError as exc:
+                raise CapacityError(f"{self.label}: сетевая ошибка — {exc}") from exc
 
-        latency_ms = (time.perf_counter() - started) * 1000
+            latency_ms = (time.perf_counter() - started) * 1000
 
-        if response.status_code != 200:
-            self._raise_for_status(response)
+            if response.status_code == 200:
+                return self._parse(response.json(), latency_ms)
 
-        return self._parse(response.json(), latency_ms)
+            wait_seconds = self._should_wait(response, attempt)
+            if wait_seconds is None:
+                self._raise_for_status(response)
+
+            if self.on_wait is not None:
+                self.on_wait(self.label, wait_seconds, attempt + 1)
+            time.sleep(wait_seconds)
+
+        # Попытки исчерпаны: ограничение оказалось не минутным.
+        raise CapacityError(
+            f"{self.label}: ограничение скорости не снялось за "
+            f"{self.max_retries} попыток ожидания"
+        )
+
+    def _should_wait(self, response: httpx.Response, attempt: int) -> float | None:
+        """
+        Сколько секунд ждать перед повтором. None — ждать бессмысленно.
+
+        ЗАЧЕМ ЭТО РАЗЛИЧЕНИЕ. Код 429 означает две совершенно разные
+        вещи, и путать их дорого:
+
+            исчерпана СУТОЧНАЯ квота  — ждать бесполезно, нужна
+                                        другая модель;
+            превышена скорость (TPM)  — через минуту всё восстановится
+                                        само.
+
+        Обнаружено при первом пакетном сборе: Groq вернул «Rate limit
+        reached ... tokens per minute (TPM): Limit 8000, Used 7816»,
+        цепочка сочла это исчерпанием ёмкости, ушла с провайдера
+        насовсем и остановила сбор. Достаточно было подождать минуту.
+
+        Различаем по заголовку Retry-After и по тексту сообщения.
+        Если провайдер явно назвал время ожидания и оно разумное —
+        ждём. Иначе считаем квоту исчерпанной.
+        """
+        if response.status_code != 429 or attempt >= self.max_retries:
+            return None
+
+        # Стандартный способ: провайдер сам сообщает, сколько ждать.
+        retry_after = response.headers.get("retry-after")
+        if retry_after:
+            try:
+                seconds = float(retry_after)
+                if 0 < seconds <= self.max_wait_s:
+                    return seconds
+            except ValueError:
+                pass
+
+        # Запасной способ: распознать формулировку в тексте ошибки.
+        # Суточную квоту ожиданием не обойти, поэтому ждём только при
+        # явном указании на ограничение в минуту.
+        message = self._extract_error_message(response).lower()
+        if any(marker in message for marker in _RATE_LIMIT_MARKERS):
+            # Рост задержки: 20, 40, 60 секунд. Минутные окна
+            # восстанавливаются целиком, дольше ждать незачем.
+            return min(20.0 * (attempt + 1), self.max_wait_s)
+
+        return None
 
 
     def _raise_for_status(self, response: httpx.Response) -> None:
