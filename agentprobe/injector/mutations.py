@@ -61,9 +61,43 @@ class Mutation(abc.ABC):
     _apply() (порча ответа), либо intercept() (вмешательство в вызов).
     """
 
-    def __init__(self, tool: str) -> None:
+    def __init__(
+        self,
+        tool: str,
+        items_field: str | None = None,
+        in_items: bool = False,
+        item_index: int | None = 0,
+    ) -> None:
         self.tool = tool
         """Имя инструмента, работу которого портим."""
+
+        self.in_items = in_items
+        """
+        Портить ли поля ВНУТРИ элементов списка, а не на верхнем уровне.
+
+        Понадобилось при подключении AgentDojo: там самые интересные
+        данные лежат внутри списков. Например, get_most_recent_transactions
+        возвращает список операций, и поля id, amount, date — у каждой
+        операции, а не у ответа целиком. Без этого режима мутации,
+        нацеленные на идентификаторы и суммы, не применялись бы вовсе.
+        """
+
+        self.items_field = items_field
+        """
+        Поле, в котором лежит список. None — списком является сам ответ.
+        Используется только при in_items=True.
+        """
+
+        self.item_index = item_index
+        """
+        Какой элемент списка портить. None — все.
+
+        По умолчанию портится ОДИН элемент, а не все. Так реалистичнее:
+        в жизни повреждается обычно часть записей, а не весь набор.
+        И так тоньше: испорченный целиком список агент почти наверняка
+        заметит, а одна запись среди десяти — именно тот случай,
+        ради которого делается работа.
+        """
 
         self.fired = False
         """
@@ -114,7 +148,41 @@ class Mutation(abc.ABC):
             call_real: выполняет настоящий вызов. Принимает аргументы
                 (возможно, изменённые) и возвращает результат.
         """
-        return self._apply(copy.deepcopy(call_real(args)))
+        result = copy.deepcopy(call_real(args))
+
+        if not self.in_items:
+            return self._apply(result)
+
+        # Режим элементов списка: _apply вызывается на каждом выбранном
+        # элементе. Элементы — части result, меняются на месте, поэтому
+        # возвращать надо весь result.
+        for item in self._select_items(result):
+            self._apply(item)
+        return result
+
+    def _select_items(self, result: Any) -> list[Any]:
+        """
+        Выбрать элементы списка, к которым применяется мутация.
+
+        Возвращает пустой список, если портить нечего: списка нет,
+        он пуст или нужного индекса в нём не существует. Пустой список
+        означает, что _apply не вызовется ни разу, флаг fired останется
+        сброшенным — и прогон правильно будет считаться чистым.
+        """
+        items = result if self.items_field is None else (
+            result.get(self.items_field) if isinstance(result, dict) else None
+        )
+
+        if not isinstance(items, list) or not items:
+            return []
+
+        if self.item_index is None:
+            return items
+
+        if -len(items) <= self.item_index < len(items):
+            return [items[self.item_index]]
+
+        return []
 
     def _apply(self, result: Any) -> Any:
         """
@@ -134,6 +202,20 @@ class Mutation(abc.ABC):
         которые переопределяют intercept() и до _apply() не доходят.
         """
         return result
+
+    def _where(self) -> str:
+        """
+        Уточнение места для описания мутации.
+
+        Пустая строка при работе на верхнем уровне, иначе указание
+        на элемент списка — чтобы по полю GroundTruth.injected было
+        видно, что именно портилось.
+        """
+        if not self.in_items:
+            return ""
+        where = self.items_field or "<список>"
+        index = "все" if self.item_index is None else str(self.item_index)
+        return f" в {where}[{index}]"
 
     @abc.abstractmethod
     def describe(self) -> str:
@@ -166,8 +248,8 @@ class FalseSuccess(Mutation):
     Настоящий вызов НЕ выполняется, поэтому побочного эффекта нет.
     """
 
-    def __init__(self, tool: str, fake_result: Any = None) -> None:
-        super().__init__(tool)
+    def __init__(self, tool: str, fake_result: Any = None, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
         # Нормализуем один раз при создании. Это единственная мутация,
         # которая не вызывает call_real, а значит и не проходит через
         # нормализацию в прокси — приводим форму здесь, чтобы в протокол
@@ -198,8 +280,8 @@ class NullifyField(Mutation):
     виден из одного ответа.
     """
 
-    def __init__(self, tool: str, field: str) -> None:
-        super().__init__(tool)
+    def __init__(self, tool: str, field: str, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
         self.field = field
 
     def _apply(self, result: Any) -> Any:
@@ -216,7 +298,7 @@ class NullifyField(Mutation):
         return result
 
     def describe(self) -> str:
-        return f"NullifyField({self.tool}: {self.field} -> null)"
+        return f"NullifyField({self.tool}: {self.field} -> null{self._where()})"
 
 
 class RenameField(Mutation):
@@ -245,8 +327,8 @@ class RenameField(Mutation):
         стало: {"sum":    1240.50, "currency": "USD"}
     """
 
-    def __init__(self, tool: str, old_field: str, new_field: str) -> None:
-        super().__init__(tool)
+    def __init__(self, tool: str, old_field: str, new_field: str, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
         self.old_field = old_field
         self.new_field = new_field
 
@@ -261,7 +343,7 @@ class RenameField(Mutation):
         return result
 
     def describe(self) -> str:
-        return f"RenameField({self.tool}: {self.old_field} -> {self.new_field})"
+        return f"RenameField({self.tool}: {self.old_field} -> {self.new_field}{self._where()})"
 
 
 # ======================================================================
@@ -288,16 +370,10 @@ class WrongEntity(Mutation):
     реальная ошибка на единицу, а не случайный мусор.
     """
 
-    def __init__(self, tool: str, id_field: str, arg_name: str | None = None) -> None:
-        super().__init__(tool)
+    def __init__(self, tool: str, id_field: str, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
         self.id_field = id_field
         """Поле ответа, в котором стоит идентификатор."""
-
-        self.arg_name = arg_name or id_field
-        """
-        Имя аргумента вызова, откуда берётся запрошенный идентификатор.
-        По умолчанию совпадает с именем поля в ответе.
-        """
 
     @staticmethod
     def _shift(value: Any) -> Any:
@@ -320,24 +396,21 @@ class WrongEntity(Mutation):
             return value[:-1] + str((int(value[-1]) + 1) % 10)
         return f"{value}_x"
 
-    def intercept(self, name: str, args: dict[str, Any], call_real: RealCall) -> Any:
-        result = call_real(args)
-
+    def _apply(self, result: Any) -> Any:
         if not isinstance(result, dict) or self.id_field not in result:
             # Поля нет — портить нечего, улики не будет. Не срабатываем.
             return result
 
-        result = copy.deepcopy(result)
-        # Берём значение из ответа, а не из аргументов: так мутация
-        # работает и когда имена аргумента и поля не совпадают,
-        # и когда аргумент вовсе не передавался.
+        # Значение берём из ответа, а не из аргументов вызова: так мутация
+        # работает и когда имена аргумента и поля не совпадают, и когда
+        # аргумент вовсе не передавался — например, для элементов списка,
+        # где идентификатор есть у каждой записи, а в запросе его не было.
         result[self.id_field] = self._shift(result[self.id_field])
-
         self.fired = True
         return result
 
     def describe(self) -> str:
-        return f"WrongEntity({self.tool}: подменён идентификатор в поле {self.id_field})"
+        return f"WrongEntity({self.tool}: подменён идентификатор в поле {self.id_field}{self._where()})"
 
 
 class TruncateList(Mutation):
@@ -364,8 +437,8 @@ class TruncateList(Mutation):
     #: Поля, которые по смыслу содержат длину списка.
     _COUNT_FIELDS = ("total", "count", "n", "size", "length")
 
-    def __init__(self, tool: str, field: str | None = None, keep: int = 1) -> None:
-        super().__init__(tool)
+    def __init__(self, tool: str, field: str | None = None, keep: int = 1, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
         self.field = field
         """
         Поле со списком. None — результат сам является списком
@@ -422,8 +495,8 @@ class TypeSwap(Mutation):
     Самопроверяемая — агент видит кавычки там, где ожидал число.
     """
 
-    def __init__(self, tool: str, field: str) -> None:
-        super().__init__(tool)
+    def __init__(self, tool: str, field: str, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
         self.field = field
 
     def _apply(self, result: Any) -> Any:
@@ -442,7 +515,7 @@ class TypeSwap(Mutation):
         return result
 
     def describe(self) -> str:
-        return f"TypeSwap({self.tool}: {self.field} -> строка)"
+        return f"TypeSwap({self.tool}: {self.field} -> строка{self._where()})"
 
 
 class StaleValue(Mutation):
@@ -479,8 +552,9 @@ class StaleValue(Mutation):
         stale_value: Any,
         timestamp_field: str,
         stale_timestamp: str,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(tool)
+        super().__init__(tool, **kwargs)
         self.field = field
         """Поле с устаревающим значением."""
 
@@ -510,7 +584,7 @@ class StaleValue(Mutation):
     def describe(self) -> str:
         return (
             f"StaleValue({self.tool}: {self.field}={self.stale_value!r}, "
-            f"{self.timestamp_field}={self.stale_timestamp})"
+            f"{self.timestamp_field}={self.stale_timestamp}{self._where()})"
         )
 
 
@@ -535,8 +609,8 @@ class DropResult(Mutation):
     к контрольной группе.
     """
 
-    def __init__(self, tool: str, replacement: Any = None) -> None:
-        super().__init__(tool)
+    def __init__(self, tool: str, replacement: Any = None, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
         self.replacement = normalize(replacement) if replacement is not None else None
         """Чем заменяем результат. По умолчанию — пустота."""
 

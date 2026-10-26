@@ -228,6 +228,9 @@ class ScenarioGenerator:
                     self._make(tool, None, "truncate_list",
                                {"field": None, "keep": self.truncate_keep})
                 )
+            # Внутрь элементов тоже заглядываем: самые ценные поля
+            # обычно там. См. пояснение у _for_items.
+            scenarios.extend(self._for_items(tool, result, items_field=None))
             return scenarios
 
         if not isinstance(result, dict):
@@ -242,6 +245,64 @@ class ScenarioGenerator:
             scenarios.extend(
                 self._for_field(tool, field_name, value, result, timestamp_field)
             )
+            if isinstance(value, list):
+                scenarios.extend(self._for_items(tool, value, items_field=field_name))
+
+        return scenarios
+
+    def _for_items(
+        self,
+        tool: str,
+        items: list[Any],
+        items_field: str | None,
+    ) -> list[Scenario]:
+        """
+        Сценарии для полей ВНУТРИ элементов списка.
+
+        Зачем это нужно. В настоящих инструментах самые содержательные
+        поля лежат не на верхнем уровне ответа, а внутри записей списка.
+        У AgentDojo get_most_recent_transactions возвращает список
+        операций, и поля id, amount, date есть у каждой операции,
+        а не у ответа целиком. Без обхода элементов мутации, нацеленные
+        на идентификаторы и суммы, не применялись бы вообще — а это
+        как раз самые ценные: подмена идентификатора даёт сильнейшую
+        улику, устаревшая сумма — чистейший случай FM-2.
+
+        Схема берётся по ПЕРВОМУ элементу: записи списка однородны,
+        и перебирать все значило бы плодить одинаковые сценарии.
+
+        Портится один элемент, а не все (item_index=0 по умолчанию
+        у мутации): в жизни повреждается часть записей, и одна
+        испорченная строка среди десяти заметно тоньше, чем весь
+        список целиком.
+        """
+        if not items or not isinstance(items[0], dict):
+            return []
+
+        sample = items[0]
+        timestamp_field = self._find_timestamp_field(sample)
+
+        # Префикс для идентификатора сценария: без него сценарии
+        # на верхнем уровне и внутри элементов с одинаковым именем
+        # поля схлопнулись бы в один.
+        prefix = f"{items_field}[]" if items_field else "[]"
+        shared = {"in_items": True, "items_field": items_field}
+
+        scenarios: list[Scenario] = []
+        for field_name, value in sample.items():
+            for scenario in self._for_field(
+                tool, field_name, value, sample, timestamp_field
+            ):
+                # TruncateList внутри элемента не нужен: списки списков
+                # в ответах инструментов практически не встречаются,
+                # а сценарий получился бы запутанным.
+                if scenario.kind == "truncate_list":
+                    continue
+                scenario.params.update(shared)
+                scenario.scenario_id = scenario.scenario_id.replace(
+                    f"{tool}.{field_name}.", f"{tool}.{prefix}.{field_name}.", 1
+                )
+                scenarios.append(scenario)
 
         return scenarios
 
