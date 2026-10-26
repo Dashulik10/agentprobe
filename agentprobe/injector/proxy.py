@@ -21,6 +21,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
+from agentprobe.core.normalize import normalize
 from agentprobe.core.trace import Trace
 from agentprobe.injector.mutations import Mutation
 
@@ -79,6 +80,13 @@ class ToolProxy:
         Поэтому прокси не вызывает инструмент сам, а передаёт мутации
         функцию call_real: пусть решает, вызывать ли, с какими аргументами
         и что вернуть.
+
+        НОРМАЛИЗАЦИЯ происходит внутри call_real, то есть ДО мутации.
+        Инструменты возвращают что угодно — число, объект pydantic,
+        список объектов, — а мутации работают со словарями и списками.
+        Приводим результат к той же форме, которую увидит агент после
+        сериализации в JSON: тогда мутация портит ровно то, что агент
+        прочитает, а не какое-то внутреннее представление.
         """
         if name not in self.tools:
             raise KeyError(
@@ -89,8 +97,11 @@ class ToolProxy:
         tool = self.tools[name]
 
         def call_real(call_args: dict[str, Any]) -> Any:
-            """Настоящий вызов инструмента. Может быть не выполнен мутацией."""
-            return tool(**call_args)
+            """
+            Настоящий вызов инструмента с приведением результата
+            к JSON-совместимой форме. Может быть не выполнен мутацией.
+            """
+            return normalize(tool(**call_args))
 
         started = time.perf_counter()
         if self.mutation is not None and self.mutation.targets(name):

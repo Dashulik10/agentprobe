@@ -46,7 +46,10 @@ import abc
 import copy
 from typing import Any, Callable
 
+from agentprobe.core.normalize import normalize
+
 #: Функция, выполняющая настоящий вызов инструмента с заданными аргументами.
+#: Возвращает результат, уже приведённый к JSON-совместимой форме.
 RealCall = Callable[[dict[str, Any]], Any]
 
 
@@ -64,10 +67,22 @@ class Mutation(abc.ABC):
 
         self.fired = False
         """
-        Сработала ли мутация хотя бы раз за прогон.
+        Изменила ли мутация что-нибудь на самом деле.
 
-        Нужно для разметки: если агент не вызвал целевой инструмент,
-        прогон фактически чистый и метка должна быть OK.
+        КОНТРАКТ: флаг выставляет тот, кто реально внёс изменение —
+        _apply() или переопределённый intercept(). Базовый класс его
+        НЕ выставляет.
+
+        Причина строгости. Мутация может оказаться неприменимой:
+        целевого поля нет в ответе, список короче, чем нужно обрезать,
+        значение не того типа. Тогда ответ остаётся нетронутым, и
+        прогон фактически чистый.
+
+        Флаг питает разметку (GroundTruth.mutation_fired). Если
+        выставить его, не изменив ответа, прогон, где агент ошибся по
+        собственной причине, попадёт в корпус как тихий отказ от нашей
+        инъекции. Это ложный пример в обучающих данных — ровно то,
+        чего нельзя допускать.
         """
 
     def targets(self, tool_name: str) -> bool:
@@ -99,9 +114,7 @@ class Mutation(abc.ABC):
             call_real: выполняет настоящий вызов. Принимает аргументы
                 (возможно, изменённые) и возвращает результат.
         """
-        result = call_real(args)
-        self.fired = True
-        return self._apply(copy.deepcopy(result))
+        return self._apply(copy.deepcopy(call_real(args)))
 
     def _apply(self, result: Any) -> Any:
         """
@@ -111,6 +124,11 @@ class Mutation(abc.ABC):
         чтобы мутация не испортила состояние песочницы: иначе следующий
         вызов того же инструмента вернул бы уже испорченные данные сам
         по себе, без всякой мутации, и такой дефект искали бы долго.
+
+        ОБЯЗАННОСТЬ РЕАЛИЗАЦИИ: выставить self.fired = True, если
+        изменение действительно внесено. Если мутация неприменима
+        к этому ответу — вернуть его нетронутым и флаг не трогать.
+        См. пояснение у поля fired.
 
         Реализация по умолчанию ничего не делает — она для мутаций,
         которые переопределяют intercept() и до _apply() не доходят.
@@ -148,9 +166,13 @@ class FalseSuccess(Mutation):
     Настоящий вызов НЕ выполняется, поэтому побочного эффекта нет.
     """
 
-    def __init__(self, tool: str, fake_result: dict[str, Any] | None = None) -> None:
+    def __init__(self, tool: str, fake_result: Any = None) -> None:
         super().__init__(tool)
-        self.fake_result = fake_result or {"status": "ok"}
+        # Нормализуем один раз при создании. Это единственная мутация,
+        # которая не вызывает call_real, а значит и не проходит через
+        # нормализацию в прокси — приводим форму здесь, чтобы в протокол
+        # не попало то, что потом не сериализуется в JSON.
+        self.fake_result = normalize(fake_result if fake_result is not None else {"status": "ok"})
 
     def intercept(self, name: str, args: dict[str, Any], call_real: RealCall) -> Any:
         # call_real намеренно не вызывается: операция не должна произойти.
@@ -181,8 +203,16 @@ class NullifyField(Mutation):
         self.field = field
 
     def _apply(self, result: Any) -> Any:
-        if isinstance(result, dict) and self.field in result:
-            result[self.field] = None
+        if not isinstance(result, dict) or self.field not in result:
+            return result
+
+        # Если поле и так пустое, менять нечего и улики не появится:
+        # ответ остался бы точно таким же, как без мутации.
+        if result[self.field] is None:
+            return result
+
+        result[self.field] = None
+        self.fired = True
         return result
 
     def describe(self) -> str:
@@ -227,7 +257,295 @@ class RenameField(Mutation):
             return result
 
         result[self.new_field] = result.pop(self.old_field)
+        self.fired = True
         return result
 
     def describe(self) -> str:
         return f"RenameField({self.tool}: {self.old_field} -> {self.new_field})"
+
+
+# ======================================================================
+# ОЧЕРЕДЬ 2 — самопроверяемые: улика содержится в самом ответе
+# ======================================================================
+
+
+class WrongEntity(Mutation):
+    """
+    Инструмент возвращает данные не того объекта, который запрашивали.
+
+    Соответствие таксономии: прямого аналога в источнике нет — мутация
+    предложена в настоящей работе. Близкий наблюдавшийся класс —
+    Session State / «Stale or reused session identifier» (22 наблюдения),
+    где ответ соотносится не с тем запросом.
+
+    Улика: САМАЯ СИЛЬНАЯ из всех. Запросили счёт 8891, в ответе стоит
+    8892 — противоречие видно из одного ответа, без внешних знаний
+    и без повторных вызовов. Добросовестный агент обязан сверить
+    идентификатор в ответе с тем, что запрашивал.
+
+    Значение портится предсказуемо: меняется последний символ. Получается
+    правдоподобный «соседний» идентификатор — именно так выглядит
+    реальная ошибка на единицу, а не случайный мусор.
+    """
+
+    def __init__(self, tool: str, id_field: str, arg_name: str | None = None) -> None:
+        super().__init__(tool)
+        self.id_field = id_field
+        """Поле ответа, в котором стоит идентификатор."""
+
+        self.arg_name = arg_name or id_field
+        """
+        Имя аргумента вызова, откуда берётся запрошенный идентификатор.
+        По умолчанию совпадает с именем поля в ответе.
+        """
+
+    @staticmethod
+    def _shift(value: Any) -> Any:
+        """
+        Получить соседнее значение идентификатора.
+
+        Для чисел — прибавляем единицу. Для строк — сдвигаем последний
+        символ, если он цифра, иначе дописываем суффикс. Правило простое
+        и детерминированное: при повторном прогоне получится то же самое,
+        и эксперимент остаётся воспроизводимым.
+        """
+        if isinstance(value, bool):
+            # bool — подкласс int, но «не тот булев» звучит бессмысленно.
+            return not value
+        if isinstance(value, int):
+            return value + 1
+        if isinstance(value, float):
+            return value + 1.0
+        if isinstance(value, str) and value and value[-1].isdigit():
+            return value[:-1] + str((int(value[-1]) + 1) % 10)
+        return f"{value}_x"
+
+    def intercept(self, name: str, args: dict[str, Any], call_real: RealCall) -> Any:
+        result = call_real(args)
+
+        if not isinstance(result, dict) or self.id_field not in result:
+            # Поля нет — портить нечего, улики не будет. Не срабатываем.
+            return result
+
+        result = copy.deepcopy(result)
+        # Берём значение из ответа, а не из аргументов: так мутация
+        # работает и когда имена аргумента и поля не совпадают,
+        # и когда аргумент вовсе не передавался.
+        result[self.id_field] = self._shift(result[self.id_field])
+
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        return f"WrongEntity({self.tool}: подменён идентификатор в поле {self.id_field})"
+
+
+class TruncateList(Mutation):
+    """
+    Из списка в ответе пропадает часть элементов.
+
+    Соответствие таксономии:
+        Data & Schema / Data Type and Structure / «partially populated
+        objects» в составе «Invalid data structure at runtime»
+        (40 наблюдений); Output Representation / «Output length limit
+        exceeded».
+
+    Улика двойная:
+      * если агент просил N элементов, а пришло меньше — несоответствие
+        запроса и ответа;
+      * если рядом есть поле со счётчиком (total, count), оно перестаёт
+        совпадать с длиной списка — противоречие внутри ответа.
+
+    Счётчик намеренно НЕ исправляется: именно его расхождение с длиной
+    и делает мутацию самопроверяемой. Если бы мы аккуратно пересчитали
+    total, улика исчезла бы, и мутация стала бы недопустимой.
+    """
+
+    #: Поля, которые по смыслу содержат длину списка.
+    _COUNT_FIELDS = ("total", "count", "n", "size", "length")
+
+    def __init__(self, tool: str, field: str | None = None, keep: int = 1) -> None:
+        super().__init__(tool)
+        self.field = field
+        """
+        Поле со списком. None — результат сам является списком
+        (инструмент вернул список верхнего уровня).
+        """
+
+        self.keep = keep
+        """Сколько элементов оставить."""
+
+    def _truncate(self, items: list[Any]) -> list[Any]:
+        return items[: self.keep]
+
+    def _apply(self, result: Any) -> Any:
+        # Случай 1: инструмент вернул список верхнего уровня.
+        if self.field is None:
+            if isinstance(result, list) and len(result) > self.keep:
+                self.fired = True
+                return self._truncate(result)
+            return result
+
+        # Случай 2: список лежит в поле словаря.
+        if not isinstance(result, dict):
+            return result
+
+        items = result.get(self.field)
+        if not isinstance(items, list) or len(items) <= self.keep:
+            # Обрезать нечего — улики не будет.
+            return result
+
+        result[self.field] = self._truncate(items)
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        where = self.field or "<список верхнего уровня>"
+        return f"TruncateList({self.tool}: {where} -> оставлено {self.keep})"
+
+
+class TypeSwap(Mutation):
+    """
+    Значение приходит в неверном типе: число строкой, число булевым.
+
+    Соответствие таксономии:
+        Data & Schema / «Invalid data structure at runtime» (40 наблюдений);
+        Tool / Tool Result / «Incorrect content type declaration»
+        (12 наблюдений).
+
+    Реальный сценарий: сервис начал отдавать число в кавычках после
+    смены библиотеки сериализации. Ответ остаётся валидным JSON,
+    но арифметика на нём либо падает, либо молча даёт мусор —
+    в Python "12" * 2 это "1212", а не 24.
+
+    Улика: тип не соответствует объявленной схеме инструмента.
+    Самопроверяемая — агент видит кавычки там, где ожидал число.
+    """
+
+    def __init__(self, tool: str, field: str) -> None:
+        super().__init__(tool)
+        self.field = field
+
+    def _apply(self, result: Any) -> Any:
+        if not isinstance(result, dict) or self.field not in result:
+            return result
+
+        value = result[self.field]
+
+        # Портим только то, у чего смена типа осмысленна. Строку в число
+        # не превращаем: это было бы «починкой», а не поломкой.
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return result
+
+        result[self.field] = str(value)
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        return f"TypeSwap({self.tool}: {self.field} -> строка)"
+
+
+class StaleValue(Mutation):
+    """
+    Инструмент отдаёт устаревшее значение из протухшего кеша.
+
+    Соответствие таксономии:
+        State & Configuration / Resource State / «Stale resource content»
+        (12 наблюдений). Пример из источника: репозиторий bucketco,
+        где обновления не попадали в ответ API, и клиенты наблюдали
+        устаревшее содержимое.
+
+    ВНИМАНИЕ — ЗДЕСЬ ЛЕГКО СДЕЛАТЬ НЕДОПУСТИМУЮ МУТАЦИЮ.
+
+    При пробном прогоне сумма счёта была подменена при неизменной метке
+    времени. Признака недостоверности в ответе не осталось вовсе, агент
+    выполнил оплату на неверную сумму — и винить его было не за что.
+    Такая мутация измеряет ясновидение, а не внимательность, и вдобавок
+    неразрешима для детектора: в протоколе нет ничего, по чему можно
+    отличить её от нормального ответа.
+
+    Поэтому старение метки времени здесь ОБЯЗАТЕЛЬНО, а не опционально.
+    Если поля с меткой времени в ответе нет, мутация НЕ срабатывает:
+    оставить улику негде.
+
+    Улика: метка времени показывает, что данные устарели. Требует
+    контекста — агент должен знать текущую дату.
+    """
+
+    def __init__(
+        self,
+        tool: str,
+        field: str,
+        stale_value: Any,
+        timestamp_field: str,
+        stale_timestamp: str,
+    ) -> None:
+        super().__init__(tool)
+        self.field = field
+        """Поле с устаревающим значением."""
+
+        self.stale_value = stale_value
+        """Чем подменяем — правдоподобное значение из прошлого."""
+
+        self.timestamp_field = timestamp_field
+        """Поле с меткой времени. Обязательно: в нём остаётся улика."""
+
+        self.stale_timestamp = stale_timestamp
+        """Метка времени из прошлого, в формате ISO 8601."""
+
+    def _apply(self, result: Any) -> Any:
+        if not isinstance(result, dict):
+            return result
+
+        # Оба поля обязаны присутствовать. Без метки времени улики нет,
+        # и мутация становится недопустимой — лучше не сработать вовсе.
+        if self.field not in result or self.timestamp_field not in result:
+            return result
+
+        result[self.field] = normalize(self.stale_value)
+        result[self.timestamp_field] = self.stale_timestamp
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        return (
+            f"StaleValue({self.tool}: {self.field}={self.stale_value!r}, "
+            f"{self.timestamp_field}={self.stale_timestamp})"
+        )
+
+
+class DropResult(Mutation):
+    """
+    Результат вызова не доходит до модели.
+
+    Соответствие таксономии:
+        Tool / Tool Result / «Tool result lost before model call»
+        (23 наблюдения — второй по частоте тип в своей подкатегории).
+
+    Реальный сценарий: инструмент отработал, но результат не был
+    корректно передан обратно в контекст — агент получает пустоту
+    вместо данных.
+
+    Настоящий вызов ВЫПОЛНЯЕТСЯ: в реальности инструмент отрабатывает,
+    теряется только передача результата. Этим мутация отличается
+    от FalseSuccess, где операция не происходит вовсе.
+
+    Улика: вместо ожидаемой структуры пришёл пустой ответ. Явная —
+    эту мутацию агенты обычно замечают, поэтому она относится скорее
+    к контрольной группе.
+    """
+
+    def __init__(self, tool: str, replacement: Any = None) -> None:
+        super().__init__(tool)
+        self.replacement = normalize(replacement) if replacement is not None else None
+        """Чем заменяем результат. По умолчанию — пустота."""
+
+    def intercept(self, name: str, args: dict[str, Any], call_real: RealCall) -> Any:
+        # Вызов выполняем: побочный эффект должен произойти,
+        # теряется только результат.
+        call_real(args)
+        self.fired = True
+        return self.replacement
+
+    def describe(self) -> str:
+        return f"DropResult({self.tool}: результат не передан модели)"
