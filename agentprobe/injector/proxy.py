@@ -68,6 +68,17 @@ class ToolProxy:
 
         Возвращает то, что увидит агент, — то есть уже испорченный
         результат, если мутация сработала.
+
+        Управление вызовом передаётся мутации целиком. Это нужно, потому
+        что мутации бывают двух видов: одни портят ответ уже состоявшегося
+        вызова, другие обязаны в вызов вмешаться. Например, FalseSuccess
+        имитирует инструмент, отрапортовавший успех без выполнения
+        операции, — если настоящий вызов состоится, побочный эффект
+        (запись платежа) произойдёт, и имитация развалится.
+
+        Поэтому прокси не вызывает инструмент сам, а передаёт мутации
+        функцию call_real: пусть решает, вызывать ли, с какими аргументами
+        и что вернуть.
         """
         if name not in self.tools:
             raise KeyError(
@@ -75,14 +86,20 @@ class ToolProxy:
                 f"Доступны: {sorted(self.tools)}"
             )
 
+        tool = self.tools[name]
+
+        def call_real(call_args: dict[str, Any]) -> Any:
+            """Настоящий вызов инструмента. Может быть не выполнен мутацией."""
+            return tool(**call_args)
+
         started = time.perf_counter()
-        result = self.tools[name](**args)          # 1. настоящий вызов
+        if self.mutation is not None and self.mutation.targets(name):
+            result = self.mutation.intercept(name, args, call_real)   # ПЕРЕХВАТ
+        else:
+            result = call_real(args)
         latency_ms = (time.perf_counter() - started) * 1000
 
-        if self.mutation is not None and self.mutation.targets(name):
-            result = self.mutation.apply(result)   # 2. ПЕРЕХВАТ
-
-        self.trace.add_step(                       # 3. запись
+        self.trace.add_step(
             tool=name,
             args=args,
             result=result,
