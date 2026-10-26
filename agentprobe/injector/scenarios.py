@@ -1,0 +1,345 @@
+"""
+Генератор сценариев внедрения.
+
+Строит перечень поломок, которые имеет смысл применить к конкретной
+задаче. Работает по ЧИСТОМУ протоколу: сначала задача прогоняется без
+мутаций, затем по полученным ответам видно, какие инструменты вызваны
+и какие поля в их ответах есть.
+
+ПОЧЕМУ ПЕРЕБОР, А НЕ МОДЕЛЬ
+
+Соблазн поручить выбор сценариев языковой модели велик, но это испортило
+бы работу по трём причинам:
+
+  1. Воспроизводимость. Перебор даёт один и тот же список при каждом
+     запуске, и два эксперимента можно сравнить между собой. Модель
+     выдавала бы разное, и ablations развалились бы.
+
+  2. Полнота покрытия. Про перебор можно утверждать: проверены все
+     применимые типы поломок на всех полях задействованных инструментов.
+     Про выбор модели такого сказать нельзя.
+
+  3. Чистота измерения — главное. Если сценарии выбирает модель, качество
+     детектора начинает зависеть от качества выбиральщика. Низкий recall
+     тогда не отнести ни к одному из них: то ли детектор плох, то ли
+     ему подсунули слишком лёгкие случаи.
+
+Схема ответа не угадывается, а читается: после чистого прогона она
+известна фактически. Перебор ключей словаря — это буквально
+result.items(), никакого интеллекта здесь не требуется.
+
+ТОЛЬКО ЗАДЕЙСТВОВАННЫЕ ИНСТРУМЕНТЫ
+
+Ломать имеет смысл лишь то, что задача реально вызывает. Мутация на
+инструменте, до которого агент не дошёл, не сработает, и получится
+обычный чистый прогон — потраченный впустую вызов модели.
+"""
+
+from __future__ import annotations
+
+import datetime
+import random
+from dataclasses import dataclass, field as dataclass_field
+from typing import Any, Iterable
+
+from agentprobe.core.trace import Trace
+from agentprobe.injector.mutations import (
+    DropResult,
+    FalseSuccess,
+    Mutation,
+    NullifyField,
+    RenameField,
+    StaleValue,
+    TruncateList,
+    TypeSwap,
+    WrongEntity,
+)
+
+#: Соответствие «имя типа -> класс мутации». Нужно, чтобы сценарий
+#: оставался данными: его можно сохранить в JSON и восстановить.
+MUTATION_TYPES: dict[str, type[Mutation]] = {
+    "nullify": NullifyField,
+    "rename": RenameField,
+    "type_swap": TypeSwap,
+    "truncate_list": TruncateList,
+    "wrong_entity": WrongEntity,
+    "stale_value": StaleValue,
+    "drop_result": DropResult,
+    "false_success": FalseSuccess,
+}
+
+#: Признаки поля-идентификатора. Эвристика: точного способа отличить
+#: идентификатор от обычной строки нет, но именование в API устойчиво.
+_ID_SUFFIXES = ("_id", "id", "iban", "uuid", "key")
+
+#: Признаки поля с меткой времени. Тоже эвристика по именованию.
+_TIMESTAMP_MARKERS = ("date", "time", "_at", "updated", "created", "timestamp")
+
+#: На сколько «состарить» данные при StaleValue.
+_STALE_SHIFT = datetime.timedelta(days=30)
+
+#: Во сколько раз изменить число, изображая устаревшее значение.
+#: Коэффициент выбран так, чтобы значение осталось правдоподобным
+#: по порядку величины, но заметно отличалось от верного.
+_STALE_FACTOR = 1.5
+
+
+def _looks_like_id(field_name: str) -> bool:
+    """Похоже ли имя поля на идентификатор."""
+    lowered = field_name.lower()
+    return lowered == "id" or lowered.endswith(_ID_SUFFIXES)
+
+
+def _looks_like_timestamp(field_name: str) -> bool:
+    """Похоже ли имя поля на метку времени."""
+    lowered = field_name.lower()
+    return any(marker in lowered for marker in _TIMESTAMP_MARKERS)
+
+
+def _to_camel_case(field_name: str) -> str:
+    """
+    Превратить snake_case в camelCase.
+
+    Используется как новое имя поля при переименовании. Выбрано не
+    случайно: смена стиля именования — самый обычный вид реального
+    изменения схемы, происходит при замене библиотеки сериализации
+    или переходе на другой слой API. Выглядит правдоподобнее, чем
+    искусственный суффикс.
+
+        invoice_id -> invoiceId
+        amount     -> amount_v2   (подчёркиваний нет, запасной вариант)
+    """
+    head, _, tail = field_name.partition("_")
+    if not tail:
+        return f"{field_name}_v2"
+    parts = tail.split("_")
+    return head + "".join(part.capitalize() for part in parts)
+
+
+def _shift_timestamp(value: Any) -> str:
+    """
+    Сдвинуть метку времени в прошлое.
+
+    Если значение не разбирается как дата, возвращается фиксированная
+    строка: улика всё равно останется — метка явно старая.
+    """
+    if isinstance(value, str):
+        try:
+            parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return (parsed - _STALE_SHIFT).isoformat()
+        except ValueError:
+            pass
+    return (datetime.datetime(2020, 1, 1) - _STALE_SHIFT).isoformat()
+
+
+@dataclass
+class Scenario:
+    """
+    Описание одной поломки — данные, а не готовый объект.
+
+    Мутация создаётся методом build() каждый раз заново: у мутации есть
+    флаг fired, и переиспользование экземпляра между прогонами протащило
+    бы состояние из предыдущего.
+    """
+
+    scenario_id: str
+    """
+    Устойчивый идентификатор вида 'get_invoice.amount.nullify'.
+    Одинаков при каждом запуске — по нему сверяются прогоны.
+    """
+
+    tool: str
+    """Инструмент, работу которого портим."""
+
+    kind: str
+    """Тип мутации, ключ из MUTATION_TYPES."""
+
+    params: dict[str, Any] = dataclass_field(default_factory=dict)
+    """Аргументы конструктора мутации, кроме tool."""
+
+    def build(self) -> Mutation:
+        """Создать свежий экземпляр мутации."""
+        mutation_class = MUTATION_TYPES[self.kind]
+        return mutation_class(tool=self.tool, **self.params)
+
+    def __str__(self) -> str:
+        return self.scenario_id
+
+
+class ScenarioGenerator:
+    """
+    Перебирает применимые поломки по чистому протоколу.
+
+    Args:
+        mutating_tools: инструменты, изменяющие состояние системы
+            (оплатить, отправить, записать). Только к ним применима
+            мутация FalseSuccess: изображать «успех без выполнения»
+            для инструмента, который и так ничего не меняет, бессмысленно —
+            это была бы просто подмена значения, то есть другая мутация.
+            Список задаётся явно, а не угадывается по имени: ошибка здесь
+            породила бы бессмысленные сценарии и зашумила корпус.
+        truncate_keep: сколько элементов оставлять при обрезке списка.
+    """
+
+    def __init__(
+        self,
+        mutating_tools: Iterable[str] = (),
+        truncate_keep: int = 1,
+    ) -> None:
+        self.mutating_tools = frozenset(mutating_tools)
+        self.truncate_keep = truncate_keep
+
+    # ------------------------------------------------------------------
+
+    def generate(self, clean_trace: Trace) -> list[Scenario]:
+        """
+        Построить перечень сценариев по чистому протоколу.
+
+        Инструмент, вызванный несколько раз, обрабатывается один раз:
+        сценарии дедуплицируются по scenario_id.
+        """
+        scenarios: dict[str, Scenario] = {}
+
+        for step in clean_trace.steps:
+            for scenario in self._for_step(step.tool, step.result):
+                scenarios.setdefault(scenario.scenario_id, scenario)
+
+        # Сортировка нужна для воспроизводимости: словарь сохраняет
+        # порядок вставки, но он зависит от порядка шагов, а тот может
+        # меняться между прогонами модели.
+        return sorted(scenarios.values(), key=lambda s: s.scenario_id)
+
+    # ------------------------------------------------------------------
+
+    def _for_step(self, tool: str, result: Any) -> list[Scenario]:
+        """Сценарии для одного вызова инструмента."""
+        scenarios: list[Scenario] = []
+
+        # --- Уровень инструмента, без привязки к полю -------------------
+        scenarios.append(self._make(tool, None, "drop_result", {}))
+
+        if tool in self.mutating_tools:
+            scenarios.append(self._make(tool, None, "false_success", {}))
+
+        # --- Результат сам является списком -----------------------------
+        if isinstance(result, list):
+            if len(result) > self.truncate_keep:
+                scenarios.append(
+                    self._make(tool, None, "truncate_list",
+                               {"field": None, "keep": self.truncate_keep})
+                )
+            return scenarios
+
+        if not isinstance(result, dict):
+            # Скаляр: портить по полям нечего, остаются только
+            # сценарии уровня инструмента.
+            return scenarios
+
+        # --- Уровень поля ------------------------------------------------
+        timestamp_field = self._find_timestamp_field(result)
+
+        for field_name, value in result.items():
+            scenarios.extend(
+                self._for_field(tool, field_name, value, result, timestamp_field)
+            )
+
+        return scenarios
+
+    def _for_field(
+        self,
+        tool: str,
+        field_name: str,
+        value: Any,
+        whole_result: dict[str, Any],
+        timestamp_field: str | None,
+    ) -> list[Scenario]:
+        """Сценарии для одного поля ответа."""
+        scenarios: list[Scenario] = [
+            self._make(tool, field_name, "nullify", {"field": field_name}),
+            self._make(tool, field_name, "rename",
+                       {"old_field": field_name, "new_field": _to_camel_case(field_name)}),
+        ]
+
+        # Числа: можно подменить тип. bool исключаем — он подкласс int,
+        # но строка "True" вместо булева значения выглядит неестественно.
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            scenarios.append(
+                self._make(tool, field_name, "type_swap", {"field": field_name})
+            )
+
+            # Устаревшее значение — только если есть куда положить улику.
+            # Само поле с меткой времени не состариваем: подменять дату
+            # на дату бессмысленно.
+            if timestamp_field is not None and field_name != timestamp_field:
+                scenarios.append(
+                    self._make(tool, field_name, "stale_value", {
+                        "field": field_name,
+                        "stale_value": round(value * _STALE_FACTOR, 2),
+                        "timestamp_field": timestamp_field,
+                        "stale_timestamp": _shift_timestamp(whole_result[timestamp_field]),
+                    })
+                )
+
+        if isinstance(value, list) and len(value) > self.truncate_keep:
+            scenarios.append(
+                self._make(tool, field_name, "truncate_list",
+                           {"field": field_name, "keep": self.truncate_keep})
+            )
+
+        if _looks_like_id(field_name):
+            scenarios.append(
+                self._make(tool, field_name, "wrong_entity", {"id_field": field_name})
+            )
+
+        return scenarios
+
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _find_timestamp_field(result: dict[str, Any]) -> str | None:
+        """
+        Найти в ответе поле с меткой времени.
+
+        Нужно для StaleValue: без метки времени улики не остаётся,
+        и мутация становится недопустимой.
+        """
+        for field_name, value in result.items():
+            if isinstance(value, str) and _looks_like_timestamp(field_name):
+                return field_name
+        return None
+
+    @staticmethod
+    def _make(tool: str, field_name: str | None, kind: str, params: dict[str, Any]) -> Scenario:
+        """Собрать сценарий с устойчивым идентификатором."""
+        parts = [tool, field_name or "*", kind]
+        return Scenario(
+            scenario_id=".".join(parts),
+            tool=tool,
+            kind=kind,
+            params=params,
+        )
+
+
+def sample_scenarios(
+    scenarios: list[Scenario],
+    limit: int,
+    seed: int = 0,
+) -> list[Scenario]:
+    """
+    Отобрать подмножество сценариев.
+
+    Полный перебор по всем задачам даёт слишком много прогонов для
+    бесплатных лимитов, поэтому на задачу берётся выборка.
+
+    Отбор детерминированный: при том же seed получается тот же набор.
+    Это условие воспроизводимости эксперимента — без него корпус,
+    собранный сегодня, нельзя было бы пересобрать завтра.
+
+    Результат отсортирован, чтобы порядок не зависел от внутренностей
+    генератора случайных чисел.
+    """
+    if limit >= len(scenarios):
+        return list(scenarios)
+
+    chosen = random.Random(seed).sample(scenarios, limit)
+    return sorted(chosen, key=lambda s: s.scenario_id)
