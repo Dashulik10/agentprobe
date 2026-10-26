@@ -55,6 +55,14 @@ from agentprobe.llm.registry import get_model  # noqa: E402
 
 DEFAULT_OUTPUT = ROOT / "data" / "corpus"
 
+#: Коды завершения. По ним скрипт-надзиратель (collect_loop.py) понимает,
+#: доделан ли план или стоит повторить позже.
+EXIT_COMPLETE = 0
+"""План выполнен полностью, повторять нечего."""
+
+EXIT_INCOMPLETE = 2
+"""Остановлено досрочно — есть что доделать при следующем запуске."""
+
 #: Цепочка моделей. Первая исчерпается — сбор продолжится на второй.
 MODEL_CHAIN = [
     "google/gemini-3.6-flash",
@@ -95,7 +103,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
     print(f"Собирать частями: run --limit N")
 
 
-def cmd_run(args: argparse.Namespace) -> None:
+def cmd_run(args: argparse.Namespace) -> int:
     """Выполнить прогоны по плану. Расходует лимиты."""
     load_dotenv(ROOT / ".env")
 
@@ -150,6 +158,9 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     if report.stopped_early:
         print("\nЗапустите ту же команду позже — собранное не потеряется.")
+        return EXIT_INCOMPLETE
+
+    return EXIT_COMPLETE
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -213,7 +224,9 @@ def main() -> None:
     p_stats.set_defaults(func=cmd_stats)
 
     args = parser.parse_args()
-    args.func(args)
+    # Команды возвращают код завершения; те, что ничего не возвращают,
+    # считаются успешными.
+    sys.exit(args.func(args) or EXIT_COMPLETE)
 
 
 if __name__ == "__main__":
