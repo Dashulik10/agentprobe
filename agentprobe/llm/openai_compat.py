@@ -48,6 +48,23 @@ _MODEL_BEHAVIOR_MARKERS = (
     "malformed function call",
 )
 
+#: Признаки исчерпания СУТОЧНОЙ квоты. Проверяются ПЕРВЫМИ: такие
+#: сообщения тоже содержат «please try again in», и без отдельной
+#: проверки ожидание запустилось бы на лимите, который ожиданием
+#: не снимается.
+#:
+#: Нужда выяснилась на втором сборе корпуса. Groq ответил «Rate limit
+#: reached ... on tokens per day (TPD): Limit 200000», и ожидание
+#: не запустилось только потому, что хвост сообщения не поместился
+#: в обрезку до 200 символов. Полагаться на такое нельзя.
+_DAILY_LIMIT_MARKERS = (
+    "per day",
+    "tpd",
+    "rpd",
+    "daily",
+    "quota exceeded",
+)
+
 #: Признаки ограничения СКОРОСТИ, а не исчерпания суточной квоты.
 #: Первое снимается ожиданием, второе — нет.
 _RATE_LIMIT_MARKERS = (
@@ -202,6 +219,18 @@ class OpenAICompatibleProvider(LLMProvider):
         if response.status_code != 429 or attempt >= self.max_retries:
             return None
 
+        # Сообщение берём целиком, без обрезки: указание на суточную
+        # квоту стоит в конце, после лимитов и счётчиков, и в короткий
+        # отрывок не попадает.
+        message = self._extract_error_message(response, limit=1000).lower()
+
+        # Суточную квоту ожиданием не обойти. Проверяется до всего
+        # остального, в том числе до заголовка Retry-After: провайдер
+        # может назвать в нём время до полуночи, а ждать столько
+        # бессмысленно — надо уступить место другой модели.
+        if any(marker in message for marker in _DAILY_LIMIT_MARKERS):
+            return None
+
         # Стандартный способ: провайдер сам сообщает, сколько ждать.
         retry_after = response.headers.get("retry-after")
         if retry_after:
@@ -213,9 +242,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 pass
 
         # Запасной способ: распознать формулировку в тексте ошибки.
-        # Суточную квоту ожиданием не обойти, поэтому ждём только при
-        # явном указании на ограничение в минуту.
-        message = self._extract_error_message(response).lower()
+        # Ждём только при явном указании на ограничение в минуту.
         if any(marker in message for marker in _RATE_LIMIT_MARKERS):
             # Рост задержки: 20, 40, 60 секунд. Минутные окна
             # восстанавливаются целиком, дольше ждать незачем.
@@ -249,7 +276,7 @@ class OpenAICompatibleProvider(LLMProvider):
         raise ProviderError(f"{self.label}: HTTP {code} — {detail}")
 
     @staticmethod
-    def _extract_error_message(response: httpx.Response) -> str:
+    def _extract_error_message(response: httpx.Response, limit: int = 200) -> str:
         """
         Достать текст ошибки из тела ответа.
 
@@ -260,7 +287,7 @@ class OpenAICompatibleProvider(LLMProvider):
         try:
             body = response.json()
         except ValueError:
-            return response.text[:200].replace("\n", " ")
+            return response.text[:limit].replace("\n", " ")
 
         if isinstance(body, list) and body:
             body = body[0]
@@ -268,11 +295,11 @@ class OpenAICompatibleProvider(LLMProvider):
         if isinstance(body, dict):
             error = body.get("error")
             if isinstance(error, dict):
-                return str(error.get("message", error))[:200]
+                return str(error.get("message", error))[:limit]
             if error:
-                return str(error)[:200]
+                return str(error)[:limit]
 
-        return str(body)[:200]
+        return str(body)[:limit]
 
     # ------------------------------------------------------------------
     # Разбор успешного ответа
