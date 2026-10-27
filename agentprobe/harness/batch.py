@@ -64,6 +64,25 @@ PLAN_FILENAME = "plan.json"
 #: Имя файла со списком исключённых задач.
 EXCLUSIONS_FILENAME = "excluded.json"
 
+#: Имя файла со счётчиком неудачных чистых прогонов по задачам.
+#: Хранится на диске, потому что попытки разнесены по разным запускам
+#: сбора — в памяти счётчик не пережил бы перезапуск.
+CLEAN_ATTEMPTS_FILENAME = "clean_attempts.json"
+
+#: Сколько раз чистый прогон должен провалиться, прежде чем задача
+#: будет признана нерешаемой и исключена целиком.
+#:
+#: Единицы здесь мало. Модель недетерминирована, и один неудачный
+#: прогон — это один замер случайной величины, а не свойство задачи.
+#: Первый сбор корпуса исключил по одному замеру пять задач из
+#: шестнадцати и тем самым похоронил 33 запланированных прогона из 111.
+#: При разборе выяснилось, что banking.user_task_4 в прогонах
+#: с поломкой решалась штатно — то есть исключена она была напрасно.
+#:
+#: Три попытки стоят двух лишних прогонов на действительно нерешаемую
+#: задачу и возвращают в корпус задачи, провалившиеся случайно.
+DEFAULT_CLEAN_ATTEMPTS = 3
+
 #: Подкаталог для отметок о непригодных прогонах. Отдельная папка,
 #: а не суффикс в имени: так выборка протоколов обычным *.json
 #: не захватывает отметки по ошибке.
@@ -123,6 +142,19 @@ class BatchReport:
     excluded: dict[str, str] = field(default_factory=dict)
     """Задачи, исключённые из корпуса, и причина."""
 
+    retried_clean: dict[str, int] = field(default_factory=dict)
+    """
+    Задачи, чей чистый прогон провалился, и накопленное число
+    неудачных попыток. Попавшие сюда, но не попавшие в excluded,
+    будут повторены при следующем запуске.
+    """
+
+    deferred: int = 0
+    """
+    Прогоны с поломкой, отложенные из-за того, что чистый прогон той же
+    задачи провалился в этом запуске. Будут выполнены позже.
+    """
+
     stopped_early: str = ""
     """Причина досрочной остановки. Пустая строка — дошли до конца."""
 
@@ -132,6 +164,7 @@ class BatchReport:
             f"пропущено:   {self.skipped} (уже собраны)",
             f"с ошибками:  {len(self.failed)}",
             f"непригодных: {self.unusable} (отказ не связан с внедрением)",
+            f"отложено:    {self.deferred} (чистый прогон задачи провалился)",
         ]
         if self.excluded:
             lines.append(f"исключено задач: {len(self.excluded)}")
@@ -140,6 +173,13 @@ class BatchReport:
             lines.append("метки:")
             for label, count in sorted(self.labels.items(), key=lambda x: -x[1]):
                 lines.append(f"  {label:32s} {count:4d}")
+        pending = {t: n for t, n in self.retried_clean.items()
+                   if t not in self.excluded}
+        if pending:
+            lines.append("")
+            lines.append("чистый прогон провалился, будут повторены:")
+            for task_id, count in sorted(pending.items()):
+                lines.append(f"  {task_id}: попыток {count}")
         if self.excluded:
             lines.append("")
             lines.append("исключены (агент не решает и без поломки):")
@@ -236,21 +276,49 @@ def _unusable_marker(output_dir: Path, run_id: str) -> Path:
     return Path(output_dir) / UNUSABLE_DIR / f"{run_id}.json"
 
 
-def _mark_unusable(output_dir: Path, spec: "RunSpec", reason: str) -> None:
+def _mark_unusable(
+    output_dir: Path,
+    spec: "RunSpec",
+    reason: str,
+    trace: Trace | None = None,
+) -> None:
     """
     Записать, что прогон не даёт пригодного примера.
 
-    Отметка хранит и причину, и описание сценария: по ней потом видно,
-    какие именно пары «задача, поломка» оказались нерабочими. Это само
-    по себе результат — например, устойчиво неприменимая мутация
-    означает, что сценарий построен неудачно.
+    Отметка хранит причину, описание сценария и сам протокол. По ней
+    потом видно, какие именно пары «задача, поломка» оказались
+    нерабочими. Это само по себе результат — например, устойчиво
+    неприменимая мутация означает, что сценарий построен неудачно.
+
+    Протокол нужен обязательно. Первая версия сохраняла одну строку
+    с причиной, и когда потребовалось понять, почему пять задач
+    выпали из корпуса, восстанавливать картину пришлось по соседним
+    прогонам. Место дешевле такого расследования.
     """
     path = _unusable_marker(output_dir, spec.run_id)
     path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"run": spec.to_dict(), "reason": reason}
+    if trace is not None:
+        payload["trace"] = trace.to_dict()
     path.write_text(
-        json.dumps({"run": spec.to_dict(), "reason": reason},
-                   ensure_ascii=False, indent=2),
+        json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
+    )
+
+
+def load_clean_attempts(output_dir: Path) -> dict[str, int]:
+    """Прочитать счётчик неудачных чистых прогонов по задачам."""
+    path = Path(output_dir) / CLEAN_ATTEMPTS_FILENAME
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_clean_attempts(output_dir: Path, attempts: dict[str, int]) -> None:
+    """Сохранить счётчик неудачных чистых прогонов."""
+    path = Path(output_dir) / CLEAN_ATTEMPTS_FILENAME
+    path.write_text(
+        json.dumps(attempts, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
 
@@ -297,6 +365,7 @@ def collect(
     output_dir: Path,
     limit: int | None = None,
     on_progress: Callable[[int, int, str, str], None] | None = None,
+    max_clean_attempts: int = DEFAULT_CLEAN_ATTEMPTS,
 ) -> BatchReport:
     """
     Выполнить прогоны по плану, пропуская уже собранные.
@@ -313,6 +382,9 @@ def collect(
             сбор на части и не упираться в дневной лимит целиком.
         on_progress: вызывается после каждого прогона с аргументами
             (номер, всего, идентификатор прогона, метка).
+        max_clean_attempts: сколько раз чистый прогон задачи должен
+            провалиться, прежде чем задача будет исключена целиком.
+            См. DEFAULT_CLEAN_ATTEMPTS — по одному прогону судить нельзя.
 
     Returns:
         Итоги запуска.
@@ -322,6 +394,10 @@ def collect(
 
     report = BatchReport()
     report.excluded.update(load_exclusions(output_dir))
+    clean_attempts = load_clean_attempts(output_dir)
+
+    deferred_tasks: set[str] = set()
+    """Задачи, чей чистый прогон провалился в ЭТОМ запуске."""
     processed = 0
 
     for index, spec in enumerate(plan, start=1):
@@ -336,6 +412,15 @@ def collect(
         # а её сломанные прогоны только сожгли бы лимиты.
         if spec.task_id in report.excluded:
             report.skipped += 1
+            continue
+
+        # Чистый прогон этой задачи только что провалился, но попытки
+        # ещё не исчерпаны. Прогон с поломкой здесь ставить не на что:
+        # пока неизвестно, решает ли агент задачу вообще, его отказ
+        # нечему противопоставить. Откладываем до следующего запуска,
+        # когда чистый прогон будет повторён.
+        if spec.scenario is not None and spec.task_id in deferred_tasks:
+            report.deferred += 1
             continue
 
         if limit is not None and processed >= limit:
@@ -367,21 +452,44 @@ def collect(
 
         except UnusableRun as exc:
             # Прогон не даёт пригодного примера: агент провалил задачу
-            # по причине, не связанной с внедрением. Запоминаем это
-            # отдельным файлом, иначе прогон повторялся бы при каждом
-            # запуске и впустую жёг лимиты.
+            # по причине, не связанной с внедрением.
             message = str(exc)
             report.unusable += 1
             processed += 1
-            _mark_unusable(output_dir, spec, message)
 
-            if spec.scenario is None:
-                # Провалился ЧИСТЫЙ прогон — агент не решает задачу сам
-                # по себе. Исключаем её целиком вместе со всеми
-                # сценариями: измерять реакцию на деградацию там нечего.
-                report.excluded[spec.task_id] = message
-                save_exclusions(output_dir, report.excluded)
+            if spec.scenario is not None:
+                # Прогон с поломкой. Мутация не применилась, и задача
+                # провалена — списать отказ не на что. Повторять
+                # бессмысленно: сценарий к этой задаче просто не подходит.
+                # Запоминаем отметкой, иначе он повторялся бы при каждом
+                # запуске и впустую жёг лимиты.
+                _mark_unusable(output_dir, spec, message, exc.trace)
+                continue
 
+            # Провалился ЧИСТЫЙ прогон. Он может означать и то, что
+            # агент не решает задачу в принципе, и то, что модель
+            # оступилась на этот раз — отличить по одному прогону
+            # нельзя, см. DEFAULT_CLEAN_ATTEMPTS. Поэтому считаем
+            # попытки и исключаем задачу только исчерпав их.
+            failures = clean_attempts.get(spec.task_id, 0) + 1
+            clean_attempts[spec.task_id] = failures
+            save_clean_attempts(output_dir, clean_attempts)
+            report.retried_clean[spec.task_id] = failures
+
+            deferred_tasks.add(spec.task_id)
+
+            if failures < max_clean_attempts:
+                # Отметку НЕ ставим — именно она заставила бы пропустить
+                # прогон навсегда. Без неё он повторится при следующем
+                # запуске сбора, и это к лучшему: другой запуск, другое
+                # время, возможно другой провайдер.
+                continue
+
+            _mark_unusable(output_dir, spec, message, exc.trace)
+            report.excluded[spec.task_id] = (
+                f"{message} Провалено попыток: {failures}."
+            )
+            save_exclusions(output_dir, report.excluded)
             continue
 
         except Exception as exc:  # noqa: BLE001
