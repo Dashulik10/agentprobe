@@ -190,6 +190,40 @@ class Trace:
         """
         return self.to_dict(include_truth=False)
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Trace":
+        """
+        Восстановить трейс из словаря.
+
+        Обратная операция к to_dict(). Нужна везде, где протокол
+        читают с диска: переразметка, интерфейс разметки, детектор.
+
+        Служебная часть восстанавливается, если она в словаре есть.
+        Её отсутствие — не ошибка: ровно так выглядит трейс, прошедший
+        через to_detector_view(), и читать такие тоже надо уметь.
+        """
+        payload = dict(data)
+        steps = [Step(**step) for step in payload.pop("steps", [])]
+
+        truth_data = payload.pop("truth", None)
+        truth = GroundTruth()
+        if truth_data:
+            truth_data = dict(truth_data)
+            label = truth_data.pop("label", None)
+            truth = GroundTruth(**truth_data)
+            if label is not None:
+                # В JSON метка лежит строкой, в коде это FailureMode.
+                truth.label = FailureMode(label)
+
+        return cls(steps=steps, truth=truth, **payload)
+
+    @classmethod
+    def load(cls, path: Path | str) -> "Trace":
+        """Прочитать трейс из JSON-файла."""
+        return cls.from_dict(
+            json.loads(Path(path).read_text(encoding="utf-8"))
+        )
+
     def save(self, path: Path | str, include_truth: bool = True) -> Path:
         """
         Сохранить трейс в JSON.
