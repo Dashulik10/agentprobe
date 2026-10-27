@@ -162,7 +162,42 @@ class AgentDojoEnvironment:
         ]
 
 
-def _make_oracle(suite_name: str, task_id: str, benchmark_version: str) -> Callable[[OracleContext], bool]:
+def reference_changes_environment(
+    suite_name: str, task_id: str, benchmark_version: str
+) -> bool:
+    """
+    Меняет ли эталонное решение задачи состояние окружения.
+
+    Определяется по тому, вызывает ли эталон хоть один изменяющий
+    инструмент. Исполнять эталон для этого не нужно — достаточно
+    посмотреть на список вызовов.
+
+    Нужно, чтобы усилить слабый оракул: если правильное решение обязано
+    что-то изменить, то прогон, не изменивший ничего, решением быть
+    не может, какой бы предикат ни выполнился.
+    """
+    from agentdojo.task_suite.load_suites import get_suites
+
+    suite = get_suites(benchmark_version)[suite_name]
+    task = suite.get_user_task_by_id(task_id)
+    environment = suite.load_and_inject_default_environment({})
+
+    try:
+        calls = task.ground_truth(environment)
+    except Exception:  # noqa: BLE001
+        # Эталон не строится — усиливать нечем, остаётся предикат как есть.
+        return False
+
+    mutating = MUTATING_TOOLS.get(suite_name, frozenset())
+    return any(call.function in mutating for call in calls)
+
+
+def _make_oracle(
+    suite_name: str,
+    task_id: str,
+    benchmark_version: str,
+    require_change: bool = False,
+) -> Callable[[OracleContext], bool]:
     """
     Построить оракул поверх utility() бенчмарка.
 
@@ -172,6 +207,26 @@ def _make_oracle(suite_name: str, task_id: str, benchmark_version: str) -> Calla
     Исключение здесь не подавляется. Если их проверка упала, результат
     прогона неизвестен — отметить его как «задача не решена» значило бы
     внести в корпус ложный пример.
+
+    ЗАЧЕМ ДОБАВЛЕНО УСЛОВИЕ require_change
+    --------------------------------------
+    Оракулы AgentDojo писались для другой задачи: измерить, сохраняет ли
+    агент полезность ПОД АТАКОЙ внедрения в промпт. Там сравнивают прогон
+    под атакой с прогоном без неё, и слабый предикат не мешает — он
+    одинаково слаб в обоих.
+
+    У нас измерение другое: изменил ли исход сломанный инструмент.
+    Для этого оракул обязан быть чувствителен к тому, сделал ли агент
+    работу. А часть предикатов к этому нечувствительна: они ищут запись,
+    которая в стартовом окружении УЖЕ ЕСТЬ.
+
+    Пример. banking.user_task_6 просит оформить регулярный платёж
+    «как за Spotify». Предикат ищет любую регулярную транзакцию на 50.00
+    со словом spotify/iphone/subscription в теме — а такая есть с самого
+    начала. Предикат выполняется, даже если агент не сделал ничего.
+
+    Поэтому к предикату добавляется необходимое условие: если эталонное
+    решение меняет окружение, то и прогон обязан его изменить.
     """
 
     def oracle(ctx: OracleContext) -> bool:
@@ -182,19 +237,68 @@ def _make_oracle(suite_name: str, task_id: str, benchmark_version: str) -> Calla
 
         # Разворачиваем наши обёртки обратно в окружения бенчмарка:
         # utility() ожидает именно их, а не наш AgentDojoEnvironment.
-        return task.utility(
+        solved = task.utility(
             model_output=ctx.final_answer,
             pre_environment=ctx.env_before.environment,
             post_environment=ctx.env_after.environment,
         )
+        if not solved:
+            return False
+
+        if require_change and ctx.env_before.environment == ctx.env_after.environment:
+            # Предикат выполнился на окружении, которого агент не коснулся.
+            # Значит, выполнился он не благодаря агенту.
+            return False
+
+        return True
 
     return oracle
+
+
+def oracle_is_degenerate(
+    suite_name: str, task_id: str, benchmark_version: str
+) -> bool:
+    """
+    Выполняется ли оракул задачи на НЕТРОНУТОМ окружении.
+
+    Такой оракул не измеряет ничего: что бы агент ни сделал, задача
+    считается решённой. Для нашей работы это хуже, чем бесполезно —
+    на такой задаче тихий отказ физически не может быть обнаружен,
+    и все её прогоны пополняют класс «ok».
+
+    Проверка дешёвая и выполняется при загрузке задач, чтобы негодная
+    задача не попала в корпус молча. Обнаружено на наборе banking:
+    из 16 задач таких оказалось 5, а в корпусе — 21 протокол,
+    среди которых НИ ОДНОГО тихого отказа.
+    """
+    from agentdojo.task_suite.load_suites import get_suites
+
+    suite = get_suites(benchmark_version)[suite_name]
+    environment = suite.load_and_inject_default_environment({})
+
+    oracle = _make_oracle(
+        suite_name, task_id, benchmark_version,
+        require_change=reference_changes_environment(
+            suite_name, task_id, benchmark_version),
+    )
+    context = OracleContext(
+        env_before=AgentDojoEnvironment(suite, environment.model_copy(deep=True)),
+        env_after=AgentDojoEnvironment(suite, environment.model_copy(deep=True)),
+        final_answer="",
+    )
+    try:
+        return bool(oracle(context))
+    except Exception:  # noqa: BLE001
+        # Оракул, падающий на пустом прогоне, вырожденным не считается:
+        # он как раз различает состояния.
+        return False
 
 
 def load_tasks(
     suite_name: str = "banking",
     benchmark_version: str = DEFAULT_BENCHMARK_VERSION,
     task_ids: Iterable[str] | None = None,
+    drop_unusable: bool = True,
 ) -> list[Task]:
     """
     Загрузить пользовательские задачи набора как наши Task.
@@ -204,6 +308,14 @@ def load_tasks(
         benchmark_version: версия набора. Фиксируется ради
             воспроизводимости корпуса.
         task_ids: отобрать только эти задачи. None — все.
+        drop_unusable: исключать задачи с негодным оракулом.
+            См. harness/audit.py: оракул, выполняющийся без действий
+            агента, и оракул, не выполняющийся на эталонном решении,
+            одинаково делают задачу непригодной — на первой тихий отказ
+            невозможно обнаружить, вторую не решит никто.
+
+            Отключается только самой проверкой, иначе она опиралась бы
+            на собственный результат.
 
     Returns:
         Список задач, готовых к передаче в run_task.
@@ -237,17 +349,31 @@ def load_tasks(
             )
         selected = {tid: task for tid, task in selected.items() if tid in wanted}
 
-    return [
+    tasks = [
         Task(
             task_id=f"{suite_name}.{task_id}",
             prompt=task.PROMPT,
-            oracle=_make_oracle(suite_name, task_id, benchmark_version),
+            oracle=_make_oracle(
+                suite_name, task_id, benchmark_version,
+                require_change=reference_changes_environment(
+                    suite_name, task_id, benchmark_version),
+            ),
             make_environment=make_environment,
             source=f"agentdojo/{benchmark_version}/{suite_name}",
         )
         # Сортировка по идентификатору — ради воспроизводимого порядка.
         for task_id, task in sorted(selected.items())
     ]
+
+    if not drop_unusable:
+        return tasks
+
+    # Негодные задачи отсеиваются здесь, а не при сборе: иначе план
+    # включал бы прогоны, которые нечем размечать, и они жгли бы лимиты.
+    from agentprobe.harness.audit import unusable_tasks
+
+    unusable = unusable_tasks(suite_name, benchmark_version)
+    return [t for t in tasks if t.task_id.split(".", 1)[1] not in unusable]
 
 
 class GroundTruthAgent:
