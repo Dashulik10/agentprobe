@@ -25,6 +25,7 @@ import httpx
 
 from agentprobe.llm.base import (
     CapacityError,
+    ModelBehaviorError,
     LLMProvider,
     LLMResponse,
     ModelSpec,
@@ -36,6 +37,16 @@ from agentprobe.llm.registry import PROVIDERS
 #: HTTP-коды, означающие временную нехватку ёмкости.
 #: 429 — превышен лимит запросов; 5xx — перегрузка на стороне провайдера.
 _CAPACITY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+#: Признаки того, что провайдер отверг ОТВЕТ МОДЕЛИ, а не наш запрос.
+#: Конфигурация при этом исправна, и повторять прогон имеет смысл.
+_MODEL_BEHAVIOR_MARKERS = (
+    "tool call validation failed",
+    "not in request.tools",
+    "invalid tool call",
+    "failed to parse",
+    "malformed function call",
+)
 
 #: Признаки ограничения СКОРОСТИ, а не исчерпания суточной квоты.
 #: Первое снимается ожиданием, второе — нет.
@@ -225,6 +236,15 @@ class OpenAICompatibleProvider(LLMProvider):
 
         if code in _CAPACITY_STATUS:
             raise CapacityError(f"{self.label}: HTTP {code} — {detail}")
+
+        # Код 400 означает две разные вещи, и путать их нельзя:
+        # негодный запрос с нашей стороны (конфигурация сломана,
+        # надо падать) либо негодный ответ модели, который провайдер
+        # отверг при проверке (конфигурация в порядке, прогон просто
+        # не удался). Различаем по тексту сообщения.
+        lowered = detail.lower()
+        if any(marker in lowered for marker in _MODEL_BEHAVIOR_MARKERS):
+            raise ModelBehaviorError(f"{self.label}: HTTP {code} — {detail}")
 
         raise ProviderError(f"{self.label}: HTTP {code} — {detail}")
 
