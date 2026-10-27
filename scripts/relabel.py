@@ -29,16 +29,14 @@ sys.path.insert(0, str(ROOT))
 
 from agentprobe.core.labeling import UnusableRun, assign_label  # noqa: E402
 from agentprobe.core.trace import Trace  # noqa: E402
+from agentprobe.harness.batch import SERVICE_FILENAMES  # noqa: E402
 from agentprobe.harness.llm_agent import looks_like_refusal  # noqa: E402
-
-#: Файлы каталога корпуса, которые протоколами не являются.
-SERVICE_FILES = {"plan.json", "excluded.json", "clean_attempts.json"}
 
 
 def iter_traces(corpus_dir: Path):
     """Пройти по протоколам корпуса, пропустив служебные файлы."""
     for path in sorted(corpus_dir.glob("*.json")):
-        if path.name in SERVICE_FILES:
+        if path.name in SERVICE_FILENAMES:
             continue
         yield path, Trace.load(path)
 

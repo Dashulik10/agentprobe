@@ -83,6 +83,19 @@ CLEAN_ATTEMPTS_FILENAME = "clean_attempts.json"
 #: задачу и возвращают в корпус задачи, провалившиеся случайно.
 DEFAULT_CLEAN_ATTEMPTS = 3
 
+#: Служебные файлы каталога корпуса — всё, что лежит рядом
+#: с протоколами, но протоколом не является.
+#:
+#: Единый список, а не перечисление по месту использования. Пока
+#: служебных файлов было два, corpus_stats перечисляла их у себя,
+#: и появление третьего (clean_attempts.json) сразу дало лишний
+#: «протокол без метки» в сводке.
+SERVICE_FILENAMES: frozenset[str] = frozenset({
+    PLAN_FILENAME,
+    EXCLUSIONS_FILENAME,
+    CLEAN_ATTEMPTS_FILENAME,
+})
+
 #: Подкаталог для отметок о непригодных прогонах. Отдельная папка,
 #: а не суффикс в имени: так выборка протоколов обычным *.json
 #: не захватывает отметки по ошибке.
@@ -526,7 +539,7 @@ def corpus_stats(output_dir: Path) -> dict[str, Any]:
     total = 0
 
     for path in sorted(output_dir.glob("*.json")):
-        if path.name in (PLAN_FILENAME, EXCLUSIONS_FILENAME):
+        if path.name in SERVICE_FILENAMES:
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
         truth = data.get("truth") or {}
