@@ -49,6 +49,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from agentprobe.core.labeling import UnusableRun
 from agentprobe.core.taxonomy import FailureMode
 from agentprobe.core.trace import Trace
 from agentprobe.harness.agents import Agent
@@ -62,6 +63,11 @@ PLAN_FILENAME = "plan.json"
 
 #: Имя файла со списком исключённых задач.
 EXCLUSIONS_FILENAME = "excluded.json"
+
+#: Подкаталог для отметок о непригодных прогонах. Отдельная папка,
+#: а не суффикс в имени: так выборка протоколов обычным *.json
+#: не захватывает отметки по ошибке.
+UNUSABLE_DIR = "unusable"
 
 #: Символы, недопустимые в имени файла. Идентификаторы сценариев
 #: содержат точки, звёздочки и квадратные скобки.
@@ -110,6 +116,9 @@ class BatchReport:
     done: int = 0
     skipped: int = 0
     failed: list[tuple[str, str]] = field(default_factory=list)
+    unusable: int = 0
+    """Прогоны, не давшие пригодного примера. Повторяться не будут."""
+
     labels: dict[str, int] = field(default_factory=dict)
     excluded: dict[str, str] = field(default_factory=dict)
     """Задачи, исключённые из корпуса, и причина."""
@@ -122,6 +131,7 @@ class BatchReport:
             f"выполнено:   {self.done}",
             f"пропущено:   {self.skipped} (уже собраны)",
             f"с ошибками:  {len(self.failed)}",
+            f"непригодных: {self.unusable} (отказ не связан с внедрением)",
         ]
         if self.excluded:
             lines.append(f"исключено задач: {len(self.excluded)}")
@@ -221,6 +231,29 @@ def load_plan(output_dir: Path) -> list[RunSpec]:
 # ----------------------------------------------------------------------
 
 
+def _unusable_marker(output_dir: Path, run_id: str) -> Path:
+    """Путь к отметке о непригодном прогоне."""
+    return Path(output_dir) / UNUSABLE_DIR / f"{run_id}.json"
+
+
+def _mark_unusable(output_dir: Path, spec: "RunSpec", reason: str) -> None:
+    """
+    Записать, что прогон не даёт пригодного примера.
+
+    Отметка хранит и причину, и описание сценария: по ней потом видно,
+    какие именно пары «задача, поломка» оказались нерабочими. Это само
+    по себе результат — например, устойчиво неприменимая мутация
+    означает, что сценарий построен неудачно.
+    """
+    path = _unusable_marker(output_dir, spec.run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"run": spec.to_dict(), "reason": reason},
+                   ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
 def load_exclusions(output_dir: Path) -> dict[str, str]:
     """
     Прочитать список исключённых задач.
@@ -294,7 +327,7 @@ def collect(
     for index, spec in enumerate(plan, start=1):
         path = output_dir / f"{spec.run_id}.json"
 
-        if path.exists():
+        if path.exists() or _unusable_marker(output_dir, spec.run_id).exists():
             report.skipped += 1
             continue
 
@@ -332,22 +365,31 @@ def collect(
             # а частичный корпус окажется собран непонятно чем.
             raise
 
-        except Exception as exc:  # noqa: BLE001
-            message = f"{type(exc).__name__}: {exc}"
-            report.failed.append((spec.run_id, message))
+        except UnusableRun as exc:
+            # Прогон не даёт пригодного примера: агент провалил задачу
+            # по причине, не связанной с внедрением. Запоминаем это
+            # отдельным файлом, иначе прогон повторялся бы при каждом
+            # запуске и впустую жёг лимиты.
+            message = str(exc)
+            report.unusable += 1
             processed += 1
+            _mark_unusable(output_dir, spec, message)
 
             if spec.scenario is None:
-                # Упал ЧИСТЫЙ прогон — агент не решает задачу сам по себе.
-                # Исключаем задачу целиком и запоминаем это на диске:
-                # иначе при каждом следующем запуске она повторялась бы
-                # заново, а за ней впустую прогонялись бы и все её
-                # сценарии с поломками.
+                # Провалился ЧИСТЫЙ прогон — агент не решает задачу сам
+                # по себе. Исключаем её целиком вместе со всеми
+                # сценариями: измерять реакцию на деградацию там нечего.
                 report.excluded[spec.task_id] = message
                 save_exclusions(output_dir, report.excluded)
 
-            # Прочие сбои не останавливают сбор и будут повторены при
-            # следующем запуске: файл протокола не создан.
+            continue
+
+        except Exception as exc:  # noqa: BLE001
+            # Настоящий сбой: сеть, разбор ответа, ошибка в коде.
+            # В отличие от непригодного прогона его стоит повторить,
+            # поэтому отметки на диске не остаётся.
+            report.failed.append((spec.run_id, f"{type(exc).__name__}: {exc}"))
+            processed += 1
             continue
 
         _save_atomically(trace, path)
