@@ -13,3 +13,6 @@ models/
 *.safetensors
 
 *.pdf
+
+# логи прогонов
+*.log
