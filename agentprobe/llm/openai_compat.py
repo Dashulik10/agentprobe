@@ -75,6 +75,12 @@ _RATE_LIMIT_MARKERS = (
     "rpm",
     "rate limit reached",
     "please try again in",
+    # Временная перегрузка на стороне провайдера. Z.ai отвечает так
+    # на бесплатном уровне: «The service may be temporarily overloaded,
+    # please try again later» — и через несколько секунд тот же запрос
+    # проходит. Наблюдалось 31.10.2026 на первом же рабочем прогоне.
+    "temporarily overloaded",
+    "try again later",
 )
 
 

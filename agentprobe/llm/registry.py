@@ -45,6 +45,13 @@ PROVIDERS: dict[str, ProviderConfig] = {
         base_url="https://api.groq.com/openai/v1",
         api_key_env="GROQ_API_KEY",
     ),
+    "zai": ProviderConfig(
+        name="zai",
+        # Международный эндпоинт Z.ai (Zhipu AI), OpenAI-совместимый.
+        # Материковый китайский — другой адрес, нам не нужен.
+        base_url="https://api.z.ai/api/paas/v4",
+        api_key_env="ZAI_API_KEY",
+    ),
 }
 
 
@@ -54,6 +61,18 @@ PROVIDERS: dict[str, ProviderConfig] = {
 #: чтобы их выбрать, а чтобы в отчёте был виден диапазон: таблица, где
 #: все модели одинаковы, выглядит подозрительно.
 VERIFIED_MODELS: list[ModelSpec] = [
+    ModelSpec(
+        provider="zai",
+        model_id="glm-4.7-flash",
+        note=(
+            "проверена 31.10.2026 полным циклом: вызов инструмента -> результат "
+            "с ролью tool -> ответ. Бесплатна по деньгам, но числовых лимитов "
+            "Z.ai не публикует и заголовков с лимитами не присылает. Режим "
+            "размышлений включён по умолчанию: в ответе есть поле "
+            "reasoning_content, разбор его игнорирует, а в истории оно "
+            "принимается обратно без ошибок"
+        ),
+    ),
     ModelSpec(
         provider="google",
         model_id="gemini-3.6-flash",

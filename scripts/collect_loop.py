@@ -58,6 +58,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 #: Код завершения сборщика, означающий «план не доделан».
 EXIT_INCOMPLETE = 2
@@ -86,9 +87,14 @@ def count_traces(corpus_dir: Path) -> int:
     """Сколько протоколов уже собрано. Служебные файлы не считаются."""
     if not corpus_dir.exists():
         return 0
+    # Список служебных файлов — общий, из batch.py. Свой список здесь
+    # отстал, когда появился clean_attempts.json, и надзиратель
+    # насчитывал на один протокол больше, чем было на диске.
+    from agentprobe.harness.batch import SERVICE_FILENAMES
+
     return sum(
         1 for path in corpus_dir.glob("*.json")
-        if path.name not in ("plan.json", "excluded.json")
+        if path.name not in SERVICE_FILENAMES
     )
 
 
@@ -102,6 +108,8 @@ def run_once(args: argparse.Namespace) -> int:
         "--output", args.output,
         "--limit", str(args.limit),
     ]
+    if args.models:
+        command += ["--models", args.models]
     completed = subprocess.run(command, cwd=ROOT)
     return completed.returncode
 
@@ -111,6 +119,9 @@ def main() -> None:
         description="Собирает корпус, сам пережидая лимиты провайдеров.",
     )
     parser.add_argument("--suite", default="banking")
+    parser.add_argument("--models", default=None,
+                        help="модели через запятую — передаются сбору как есть. "
+                             "Не задано — цепочка по умолчанию из collect_corpus.py")
     parser.add_argument("--output", default=str(ROOT / "data" / "corpus"))
     parser.add_argument("--limit", type=int, default=10,
                         help="прогонов за одну попытку")

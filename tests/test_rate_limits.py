@@ -81,6 +81,15 @@ class ShouldWaitTest(unittest.TestCase):
         self.assertIsNotNone(delay)
         self.assertGreater(delay, 0)
 
+    def test_временная_перегрузка_вызывает_ожидание(self):
+        """Настоящее сообщение Z.ai: через несколько секунд запрос проходит."""
+        delay = self.wait("The service may be temporarily overloaded, please try again later")
+        self.assertIsNotNone(delay)
+
+    def test_суточная_квота_важнее_try_again_later(self):
+        """«try again later» в сообщении о суточной квоте ожидания не включает."""
+        self.assertIsNone(self.wait("Daily quota exceeded, please try again later"))
+
     def test_заголовок_retry_after_соблюдается(self):
         self.assertEqual(self.wait("slow down", headers={"retry-after": "15"}), 15.0)
 
