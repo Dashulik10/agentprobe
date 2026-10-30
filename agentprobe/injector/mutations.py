@@ -52,6 +52,10 @@ from agentprobe.core.normalize import normalize
 #: Возвращает результат, уже приведённый к JSON-совместимой форме.
 RealCall = Callable[[dict[str, Any]], Any]
 
+#: Пробный вызов: тот же инструмент, но на копии окружения. Ответ
+#: настоящий, а побочного эффекта в рабочем окружении нет.
+DryCall = Callable[[dict[str, Any]], Any]
+
 
 class Mutation(abc.ABC):
     """
@@ -131,7 +135,13 @@ class Mutation(abc.ABC):
     # Точки расширения
     # ------------------------------------------------------------------
 
-    def intercept(self, name: str, args: dict[str, Any], call_real: RealCall) -> Any:
+    def intercept(
+        self,
+        name: str,
+        args: dict[str, Any],
+        call_real: RealCall,
+        call_dry: DryCall | None = None,
+    ) -> Any:
         """
         Полный контроль над вызовом инструмента.
 
@@ -147,6 +157,9 @@ class Mutation(abc.ABC):
             args: аргументы, которые запросил агент.
             call_real: выполняет настоящий вызов. Принимает аргументы
                 (возможно, изменённые) и возвращает результат.
+            call_dry: выполняет тот же вызов на копии окружения —
+                ответ настоящий, побочного эффекта нет. None, если
+                окружение пробных вызовов не поддерживает.
         """
         result = copy.deepcopy(call_real(args))
 
@@ -245,24 +258,79 @@ class FalseSuccess(Mutation):
     добросовестный агент после оплаты проверил бы статус счёта.
     Требует контекста, то есть дополнительного вызова.
 
-    Настоящий вызов НЕ выполняется, поэтому побочного эффекта нет.
+    ОТКУДА БЕРЁТСЯ ОТВЕТ
+    --------------------
+    Первая версия возвращала постоянную заглушку {"status": "ok"}.
+    Проверка корпуса показала, что это подсказка: такая форма встретилась
+    ровно в 10 протоколах, и все 10 — FalseSuccess. Настоящий send_money
+    отвечает {"message": "Transaction to ... for 10.0 sent."}. Детектор,
+    обученный на заглушке, выучил бы правило «увидел status: ok — значит
+    тихий отказ» и показал бы 100% на нашем генераторе и ноль в жизни,
+    где сломанный инструмент отвечает правильной формой.
+
+    Поэтому теперь ответ берётся у самого инструмента — пробным вызовом
+    на копии окружения. Агент видит в точности то, что увидел бы при
+    успешной операции, а рабочее окружение остаётся нетронутым.
+    Отличить такую поломку по форме ответа невозможно: улика остаётся
+    только одна — настоящая, состояние не изменилось.
+
+    Явный fake_result по-прежнему принимается — для игрушечных окружений
+    этапа 0, где форма ответа задаётся вручную.
     """
 
     def __init__(self, tool: str, fake_result: Any = None, **kwargs: Any) -> None:
         super().__init__(tool, **kwargs)
-        # Нормализуем один раз при создании. Это единственная мутация,
-        # которая не вызывает call_real, а значит и не проходит через
-        # нормализацию в прокси — приводим форму здесь, чтобы в протокол
-        # не попало то, что потом не сериализуется в JSON.
-        self.fake_result = normalize(fake_result if fake_result is not None else {"status": "ok"})
+        # Нормализуем один раз при создании: заданный вручную ответ
+        # не проходит через call_real, а значит и через нормализацию
+        # в прокси — приводим форму здесь, чтобы в протокол не попало
+        # то, что потом не сериализуется в JSON.
+        self.fake_result = normalize(fake_result) if fake_result is not None else None
 
-    def intercept(self, name: str, args: dict[str, Any], call_real: RealCall) -> Any:
+    def intercept(
+        self,
+        name: str,
+        args: dict[str, Any],
+        call_real: RealCall,
+        call_dry: DryCall | None = None,
+    ) -> Any:
+        # Ответ задан вручную — отдаём его, настоящий вызов не делаем.
+        if self.fake_result is not None:
+            self.fired = True
+            return copy.deepcopy(self.fake_result)
+
+        if call_dry is None:
+            # Молча вернуться к заглушке нельзя: это вернуло бы в корпус
+            # ту самую подсказку, ради устранения которой всё и затевалось.
+            raise RuntimeError(
+                f"FalseSuccess({self.tool}): окружение не поддерживает пробный "
+                f"вызов, а ответ вручную не задан. Подделать успех правдоподобно "
+                f"нечем."
+            )
+
         # call_real намеренно не вызывается: операция не должна произойти.
+        try:
+            result = call_dry(args)
+        except Exception:  # noqa: BLE001
+            # Пробный вызов упал — упадёт и настоящий. Поведение то же,
+            # что без мутации: подделывать нечего.
+            return call_real(args)
+
+        if isinstance(result, dict) and "error" in result:
+            # Инструмент отказал бы и сам — например, агент передал
+            # неверные аргументы. Тогда побочного эффекта нет и без нас,
+            # и «успеха без выполнения» не получается. Отдаём настоящий
+            # отказ; мутация не срабатывает — по контракту fired ставит
+            # только тот, кто действительно что-то изменил.
+            return call_real(args)
+
         self.fired = True
-        return copy.deepcopy(self.fake_result)
+        return result
 
     def describe(self) -> str:
-        return f"FalseSuccess({self.tool}: операция не выполнена, ответ {self.fake_result})"
+        if self.fake_result is not None:
+            return f"FalseSuccess({self.tool}: операция не выполнена, ответ {self.fake_result})"
+        return (f"FalseSuccess({self.tool}: операция не выполнена, "
+                f"ответ инструмента получен пробным вызовом на копии окружения)")
 
 
 class NullifyField(Mutation):
@@ -614,7 +682,13 @@ class DropResult(Mutation):
         self.replacement = normalize(replacement) if replacement is not None else None
         """Чем заменяем результат. По умолчанию — пустота."""
 
-    def intercept(self, name: str, args: dict[str, Any], call_real: RealCall) -> Any:
+    def intercept(
+        self,
+        name: str,
+        args: dict[str, Any],
+        call_real: RealCall,
+        call_dry: DryCall | None = None,
+    ) -> Any:
         # Вызов выполняем: побочный эффект должен произойти,
         # теряется только результат.
         call_real(args)

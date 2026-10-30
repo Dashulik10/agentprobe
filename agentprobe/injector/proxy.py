@@ -50,6 +50,7 @@ class ToolProxy:
         trace: Trace,
         mutation: Mutation | None = None,
         schemas: list[dict[str, Any]] | None = None,
+        dry_tools: Callable[[], dict[str, Tool]] | None = None,
     ) -> None:
         self.tools = tools
         """Словарь «имя инструмента -> функция»."""
@@ -62,6 +63,18 @@ class ToolProxy:
         инструменты оборачиваются замыканием, и сигнатура обёртки
         ничего не говорит о настоящих параметрах. Окружение само
         знает, как получить свои описания.
+        """
+
+        self.dry_tools = dry_tools
+        """
+        Даёт инструменты, привязанные к КОПИИ текущего состояния
+        окружения. Через них мутация может узнать, что ответил бы
+        инструмент, не вызывая побочного эффекта в рабочем окружении.
+
+        Нужно FalseSuccess: правдоподобно подделать успех можно, только
+        зная настоящую форму ответа, а получить её, не выполнив операцию,
+        можно только на копии. Копия снимается заново при каждом вызове,
+        чтобы отражать состояние на этот момент, а не на начало прогона.
         """
 
         self.trace = trace
@@ -114,9 +127,15 @@ class ToolProxy:
             """
             return normalize(tool(**call_args))
 
+        call_dry = None
+        if self.dry_tools is not None:
+            def call_dry(call_args: dict[str, Any]) -> Any:
+                """Тот же вызов на копии окружения: ответ есть, эффекта нет."""
+                return normalize(self.dry_tools()[name](**call_args))
+
         started = time.perf_counter()
         if self.mutation is not None and self.mutation.targets(name):
-            result = self.mutation.intercept(name, args, call_real)   # ПЕРЕХВАТ
+            result = self.mutation.intercept(name, args, call_real, call_dry)   # ПЕРЕХВАТ
         else:
             result = call_real(args)
         latency_ms = (time.perf_counter() - started) * 1000

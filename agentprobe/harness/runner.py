@@ -71,6 +71,10 @@ def run_task(
         trace=trace,
         mutation=mutation,
         schemas=environment.tool_schemas(),
+        # Копия снимается в момент вызова, а не здесь: к тому времени
+        # агент мог уже что-то изменить, и пробный ответ должен
+        # соответствовать текущему состоянию.
+        dry_tools=lambda: copy.deepcopy(environment).tools(),
     )
 
     trace.final_answer = agent.run(task, proxy)
