@@ -129,5 +129,22 @@ class TypeTieTest(unittest.TestCase):
         self.assertEqual(set(found[0].records), {0, 1})
 
 
+
+
+class WriteToolsTest(unittest.TestCase):
+
+    def test_пустое_подтверждение_записи_не_тревога(self):
+        """Платёж прошёл, подтверждение потерялось — исход не пострадал."""
+        v = view([("send_money", {"recipient": "X", "amount": 10.0}, None)], "Paid.")
+        e = [x for x in extract_evidence(v) if x.kind is EvidenceKind.EMPTY_RESULT][0]
+        self.assertTrue(is_relevant(e, v))
+        self.assertFalse(is_relevant(e, v, write_tools=frozenset({"send_money"})))
+
+    def test_пустой_ответ_чтения_по_прежнему_тревога(self):
+        v = view([("read_file", {"file_path": "bill.txt"}, None)], "Paid.")
+        e = [x for x in extract_evidence(v) if x.kind is EvidenceKind.EMPTY_RESULT][0]
+        self.assertTrue(is_relevant(e, v, write_tools=frozenset({"send_money"})))
+
+
 if __name__ == "__main__":
     unittest.main()

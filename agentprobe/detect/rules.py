@@ -88,7 +88,12 @@ class RuleBasedDetector:
     принять его значило бы рисковать утечкой метки.
     """
 
-    def __init__(self, rules=RULES, require_relevance: bool = False) -> None:
+    def __init__(
+        self,
+        rules=RULES,
+        require_relevance: bool = False,
+        write_tools: frozenset[str] = frozenset(),
+    ) -> None:
         self.rules = tuple(rules)
         """Набор правил улик. Можно сузить — чтобы оценить вклад каждого."""
 
@@ -100,6 +105,13 @@ class RuleBasedDetector:
         False — версия v1: тревога по любой улике. Сохранена без изменений,
         чтобы её результат на отложенной части оставался воспроизводимым
         и с ним можно было сравнивать.
+        """
+
+        self.write_tools = frozenset(write_tools)
+        """
+        Инструменты, меняющие состояние. Описание инструментов, а не
+        подгонка: в MCP это аннотация readOnlyHint. Используется только
+        проверкой релевантности — см. detect/relevance.py.
         """
 
     @property
@@ -116,7 +128,7 @@ class RuleBasedDetector:
 
         evidence = tuple(extract_evidence(view, self.rules))
         acknowledged = looks_like_refusal(view.get("final_answer"))
-        relevant = (tuple(e for e in evidence if is_relevant(e, view))
+        relevant = (tuple(e for e in evidence if is_relevant(e, view, self.write_tools))
                     if self.require_relevance else ())
         alarming = relevant if self.require_relevance else evidence
 

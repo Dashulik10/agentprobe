@@ -185,10 +185,16 @@ def main() -> int:
     part = HOLDOUT if args.holdout else DEV
     selected = split_by_task(traces, lambda t: t.task_id)[part]
 
-    detector = RuleBasedDetector(require_relevance=args.detector == "v2")
+    # Какие инструменты пишут — описание инструментов набора (в MCP это
+    # аннотация readOnlyHint), передаётся детектору как знание о среде.
+    from agentprobe.harness.agentdojo_suite import MUTATING_TOOLS
+    suite = traces[0].task_id.split(".", 1)[0] if traces else "banking"
+    detector = RuleBasedDetector(require_relevance=args.detector == "v2",
+                                 write_tools=MUTATING_TOOLS.get(suite, frozenset()))
     rows = [(trace, detector.predict(trace.to_detector_view())) for trace in selected]
 
-    print(f"детектор: {detector.name} · корпус: {args.corpus}")
+    print(f"детектор: {detector.name} · корпус: {args.corpus} · "
+          f"пишущих инструментов известно: {len(detector.write_tools)}")
     print(f"часть: {'ОТЛОЖЕННАЯ' if args.holdout else 'настроечная'} · "
           f"протоколов {len(rows)} · задач {len({t.task_id for t, _ in rows})}")
     print("метки:", dict(Counter(t.truth.label.value for t, _ in rows)))
