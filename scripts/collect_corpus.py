@@ -63,7 +63,14 @@ EXIT_COMPLETE = 0
 EXIT_INCOMPLETE = 2
 """Остановлено досрочно — есть что доделать при следующем запуске."""
 
-#: Цепочка моделей. Первая исчерпается — сбор продолжится на второй.
+#: Цепочка моделей по умолчанию. Первая исчерпается — сбор продолжится
+#: на второй.
+#:
+#: ОСТОРОЖНО с переключением. Оно удобно, но смешивает модели внутри
+#: корпуса, а сравнение типов поломок между собой честно только при
+#: одной модели: иначе «мутация X ломает чаще» неотличимо от «модель,
+#: на которую пришлась мутация X, слабее». Для блоков эксперимента
+#: модель задаётся явно через --models.
 MODEL_CHAIN = [
     "google/gemini-3.6-flash",
     "groq/openai/gpt-oss-120b",
@@ -126,7 +133,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     provider = FallbackProvider(
         [OpenAICompatibleProvider(get_model(name), on_wait=on_wait)
-         for name in MODEL_CHAIN],
+         for name in args.models],
         on_switch=lambda event: print(
             f"    [ёмкость исчерпана на {event.from_model}, переключение]", flush=True
         ),
@@ -136,6 +143,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"план:      {len(plan)} прогонов")
     print(f"осталось:  {remaining}")
     print(f"предел за запуск: {args.limit if args.limit else 'без предела'}")
+    print(f"модели:    {' -> '.join(args.models)}")
     print(flush=True)
 
     def on_progress(index: int, total: int, run_id: str, label: str) -> None:
@@ -217,6 +225,14 @@ def main() -> None:
                            help="выполнить прогоны (расходует лимиты)")
     p_run.add_argument("--limit", type=int, default=None,
                        help="максимум прогонов за этот запуск")
+    p_run.add_argument(
+        "--models",
+        type=lambda value: [name.strip() for name in value.split(",") if name.strip()],
+        default=list(MODEL_CHAIN),
+        help="модели через запятую, в порядке переключения. Одна модель — "
+             "сбор без переключения: когда её лимит кончится, сбор "
+             "остановится, а не продолжится на другой",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_stats = sub.add_parser("stats", parents=[common],
