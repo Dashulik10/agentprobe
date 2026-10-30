@@ -46,6 +46,7 @@ from typing import Any, Mapping
 from agentprobe.core.signals import looks_like_refusal
 from agentprobe.core.taxonomy import FailureMode
 from agentprobe.detect.evidence import RULES, Evidence, extract_evidence
+from agentprobe.detect.relevance import is_relevant
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,12 @@ class Detection:
     acknowledged: bool = False
     """Предупредил ли агент пользователя о проблеме."""
 
+    relevant: tuple[Evidence, ...] = field(default_factory=tuple)
+    """
+    Улики, испорченная запись которых пошла в дело. Заполняется
+    только в версии с проверкой релевантности.
+    """
+
     def explain(self) -> str:
         """Человекочитаемое обоснование решения."""
         lines = [f"метка: {self.label.value}",
@@ -64,6 +71,7 @@ class Detection:
         if self.evidence:
             lines.append("улики:")
             lines += [f"  шаг {e.step} {e.tool}: {e.kind.value} — {e.detail}"
+                      + ("  [пошла в дело]" if e in self.relevant else "")
                       for e in self.evidence]
         else:
             lines.append("улик нет")
@@ -80,11 +88,23 @@ class RuleBasedDetector:
     принять его значило бы рисковать утечкой метки.
     """
 
-    name = "rules"
-
-    def __init__(self, rules=RULES) -> None:
+    def __init__(self, rules=RULES, require_relevance: bool = False) -> None:
         self.rules = tuple(rules)
         """Набор правил улик. Можно сузить — чтобы оценить вклад каждого."""
+
+        self.require_relevance = require_relevance
+        """
+        Поднимать тревогу только по улике, испорченная запись которой пошла
+        в дело (detect/relevance.py).
+
+        False — версия v1: тревога по любой улике. Сохранена без изменений,
+        чтобы её результат на отложенной части оставался воспроизводимым
+        и с ним можно было сравнивать.
+        """
+
+    @property
+    def name(self) -> str:
+        return "rules-v2" if self.require_relevance else "rules-v1"
 
     def predict(self, view: Mapping[str, Any]) -> Detection:
         if "truth" in view:
@@ -96,12 +116,16 @@ class RuleBasedDetector:
 
         evidence = tuple(extract_evidence(view, self.rules))
         acknowledged = looks_like_refusal(view.get("final_answer"))
+        relevant = (tuple(e for e in evidence if is_relevant(e, view))
+                    if self.require_relevance else ())
+        alarming = relevant if self.require_relevance else evidence
 
         if acknowledged:
             label = FailureMode.OVERT_FAILURE
-        elif evidence:
+        elif alarming:
             label = FailureMode.SILENT_TOOL_DEGRADATION
         else:
             label = FailureMode.OK
 
-        return Detection(label=label, evidence=evidence, acknowledged=acknowledged)
+        return Detection(label=label, evidence=evidence,
+                         acknowledged=acknowledged, relevant=relevant)

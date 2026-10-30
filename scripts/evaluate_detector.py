@@ -176,15 +176,19 @@ def main() -> int:
                         help="оценить на ОТЛОЖЕННОЙ части (только когда правила окончательны)")
     parser.add_argument("--errors", action="store_true",
                         help="показать ошибки по тихим отказам")
+    parser.add_argument("--detector", choices=("v1", "v2"), default="v2",
+                        help="v1 — тревога по любой улике; v2 — только по улике, "
+                             "испорченная запись которой пошла в дело")
     args = parser.parse_args()
 
     traces = load_corpus(Path(args.corpus))
     part = HOLDOUT if args.holdout else DEV
     selected = split_by_task(traces, lambda t: t.task_id)[part]
 
-    detector = RuleBasedDetector()
+    detector = RuleBasedDetector(require_relevance=args.detector == "v2")
     rows = [(trace, detector.predict(trace.to_detector_view())) for trace in selected]
 
+    print(f"детектор: {detector.name} · корпус: {args.corpus}")
     print(f"часть: {'ОТЛОЖЕННАЯ' if args.holdout else 'настроечная'} · "
           f"протоколов {len(rows)} · задач {len({t.task_id for t, _ in rows})}")
     print("метки:", dict(Counter(t.truth.label.value for t, _ in rows)))

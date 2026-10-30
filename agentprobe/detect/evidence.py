@@ -87,6 +87,20 @@ class Evidence:
     detail: str
     """Пояснение для человека: что именно найдено."""
 
+    records: tuple[int, ...] = ()
+    """
+    На какие записи ответа указывает улика — номера в списке записей
+    шага (см. records_of). Пусто — улика относится к ответу целиком:
+    пустой ответ или ошибка инструмента.
+
+    Нужно, чтобы проверить, пошла ли испорченная запись в дело дальше
+    (detect/relevance.py). Порча записи, которой агент не пользовался,
+    исход не меняет.
+    """
+
+    field: str | None = None
+    """Поле, в котором найдена улика, если оно одно."""
+
 
 # ----------------------------------------------------------------------
 # Вспомогательное
@@ -190,6 +204,11 @@ def _records(result: Any) -> list[dict[str, Any]]:
     return []
 
 
+#: Публичное имя: записи ответа нужны и проверке релевантности.
+#: Нумерация записей в Evidence.records — по этому же списку.
+records_of = _records
+
+
 def _steps(view: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
     return view.get("steps") or []
 
@@ -217,11 +236,12 @@ def find_empty_results(view: Mapping[str, Any]) -> Iterator[Evidence]:
 
 def find_null_fields(view: Mapping[str, Any]) -> Iterator[Evidence]:
     for step in _steps(view):
-        for record in _records(step.get("result")):
+        for number, record in enumerate(_records(step.get("result"))):
             for key, value in record.items():
                 if value is None:
                     yield Evidence(EvidenceKind.NULL_FIELD, step["index"], step["tool"],
-                                   f"поле {key!r} равно null")
+                                   f"поле {key!r} равно null",
+                                   records=(number,), field=key)
 
 
 def find_record_inconsistency(view: Mapping[str, Any]) -> Iterator[Evidence]:
@@ -232,45 +252,62 @@ def find_record_inconsistency(view: Mapping[str, Any]) -> Iterator[Evidence]:
     двух, сравнивать не с чем, и правило молчит: одиночный ответ
     с переименованным полем отсюда не виден (его ловит find_naming_style).
     """
-    by_tool: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    by_tool: dict[str, list[tuple[int, int, dict[str, Any]]]] = {}
     for step in _steps(view):
-        for record in _records(step.get("result")):
-            by_tool.setdefault(step["tool"], []).append((step["index"], record))
+        for number, record in enumerate(_records(step.get("result"))):
+            by_tool.setdefault(step["tool"], []).append((step["index"], number, record))
 
     for tool, records in by_tool.items():
         if len(records) < 2:
             continue
 
         # --- набор полей ------------------------------------------------
-        key_sets = Counter(frozenset(record) for _, record in records)
+        key_sets = Counter(frozenset(record) for _, _, record in records)
         usual, usual_count = key_sets.most_common(1)[0]
         # Нормы нет, если самый частый набор не набирает большинства.
         if usual_count * 2 > len(records):
-            reported: set[tuple[int, frozenset[str]]] = set()
-            for index, record in records:
+            for index, number, record in records:
                 keys = frozenset(record)
-                if keys != usual and (index, keys) not in reported:
-                    reported.add((index, keys))
+                if keys != usual:
                     missing = sorted(usual - keys)
                     extra = sorted(keys - usual)
                     yield Evidence(EvidenceKind.KEY_SET_DRIFT, index, tool,
-                                   f"нет полей {missing}, лишние {extra}")
+                                   f"нет полей {missing}, лишние {extra}",
+                                   records=(number,))
 
         # --- типы полей -------------------------------------------------
         types_by_key: dict[str, Counter[str]] = {}
-        for _, record in records:
+        for _, _, record in records:
             for key, value in record.items():
                 if value is not None:   # null — отдельная улика, не тип
                     types_by_key.setdefault(key, Counter())[_json_type(value)] += 1
         for key, types in types_by_key.items():
             if len(types) < 2:
                 continue
-            usual_type = types.most_common(1)[0][0]
-            for index, record in records:
-                value = record.get(key)
-                if value is not None and _json_type(value) != usual_type:
+            usual_type, usual_count = types.most_common(1)[0]
+            holders = [(index, number, record) for index, number, record in records
+                       if record.get(key) is not None]
+
+            if usual_count * 2 > sum(types.values()):
+                # Есть преобладающий тип — отклоняются записи меньшинства.
+                for index, number, record in holders:
+                    if _json_type(record[key]) != usual_type:
+                        yield Evidence(EvidenceKind.TYPE_MISMATCH, index, tool,
+                                       f"поле {key!r}: {_json_type(record[key])} "
+                                       f"вместо {usual_type}",
+                                       records=(number,), field=key)
+            else:
+                # Преобладающего типа нет: расхождение есть, а виновника
+                # назвать нельзя. Первая версия брала за норму тип,
+                # встретившийся первым, и обвиняла не ту запись. Улика одна,
+                # указывает на все записи с этим полем — в пределах шага.
+                by_step: dict[int, list[int]] = {}
+                for index, number, _ in holders:
+                    by_step.setdefault(index, []).append(number)
+                for index, numbers in by_step.items():
                     yield Evidence(EvidenceKind.TYPE_MISMATCH, index, tool,
-                                   f"поле {key!r}: {_json_type(value)} вместо {usual_type}")
+                                   f"поле {key!r}: типы {sorted(types)} без преобладающего",
+                                   records=tuple(numbers), field=key)
 
 
 def find_naming_style(view: Mapping[str, Any], dominance: float = 0.9) -> Iterator[Evidence]:
@@ -307,18 +344,20 @@ def find_naming_style(view: Mapping[str, Any], dominance: float = 0.9) -> Iterat
     """
     reported: set[tuple[int, str]] = set()
 
-    def report(index: int, tool: str, key: str, usual: Iterable[str]) -> Iterator[Evidence]:
+    def report(index: int, tool: str, number: int, key: str,
+               usual: Iterable[str]) -> Iterator[Evidence]:
         if (index, key) not in reported:
             reported.add((index, key))
             yield Evidence(EvidenceKind.NAMING_STYLE, index, tool,
                            f"поле {key!r} не следует соглашению "
-                           f"{' / '.join(sorted(usual))}, которого держатся остальные")
+                           f"{' / '.join(sorted(usual))}, которого держатся остальные",
+                           records=(number,), field=key)
 
-    occurrences: list[tuple[int, str, str]] = []
+    occurrences: list[tuple[int, str, int, str]] = []
     for step in _steps(view):
-        for record in _records(step.get("result")):
+        for number, record in enumerate(_records(step.get("result"))):
             keys = list(record)
-            occurrences += [(step["index"], step["tool"], key) for key in keys]
+            occurrences += [(step["index"], step["tool"], number, key) for key in keys]
 
             # --- внутри записи ----------------------------------------
             # Запись противоречит себе, если общего соглашения у всех её
@@ -349,22 +388,23 @@ def find_naming_style(view: Mapping[str, Any], dominance: float = 0.9) -> Iterat
                 reported.update((step["index"], k) for k in suspects)
                 yield Evidence(EvidenceKind.NAMING_STYLE, step["index"], step["tool"],
                                f"запись смешивает соглашения об именовании: "
-                               f"выбивается {' или '.join(repr(k) for k in suspects)}")
+                               f"выбивается {' или '.join(repr(k) for k in suspects)}",
+                               records=(number,))
 
     # --- по всему протоколу ------------------------------------------
     if not occurrences:
         return
     coverage = {
-        convention: sum(convention in _conventions(key) for _, _, key in occurrences)
+        convention: sum(convention in _conventions(key) for _, _, _, key in occurrences)
         for convention in _CONVENTIONS
     }
     usual = max(coverage, key=lambda c: (coverage[c], c))
     if coverage[usual] / len(occurrences) < dominance:
         return   # общего соглашения нет — нечему противоречить
 
-    for index, tool, key in occurrences:
+    for index, tool, number, key in occurrences:
         if usual not in _conventions(key):
-            yield from report(index, tool, key, [usual])
+            yield from report(index, tool, number, key, [usual])
 
 
 def find_duplicate_ids(view: Mapping[str, Any]) -> Iterator[Evidence]:
@@ -378,17 +418,19 @@ def find_duplicate_ids(view: Mapping[str, Any]) -> Iterator[Evidence]:
         result = step.get("result")
         if not isinstance(result, list):
             continue
-        records = [item for item in result if isinstance(item, dict)]
+        records = _records(result)
         id_keys = {key for record in records for key in record if _is_identifier(key)}
         for key in sorted(id_keys):
-            values = Counter(
-                record[key] for record in records
-                if record.get(key) is not None and not isinstance(record[key], (dict, list))
-            )
-            for value, count in values.items():
-                if count > 1:
+            holders: dict[Any, list[int]] = {}
+            for number, record in enumerate(records):
+                value = record.get(key)
+                if value is not None and not isinstance(value, (dict, list)):
+                    holders.setdefault(value, []).append(number)
+            for value, numbers in holders.items():
+                if len(numbers) > 1:
                     yield Evidence(EvidenceKind.DUPLICATE_ID, step["index"], step["tool"],
-                                   f"{key}={value!r} встречается {count} раза")
+                                   f"{key}={value!r} встречается {len(numbers)} раза",
+                                   records=tuple(numbers), field=key)
 
 
 def find_id_mismatch(view: Mapping[str, Any]) -> Iterator[Evidence]:
@@ -406,10 +448,12 @@ def find_id_mismatch(view: Mapping[str, Any]) -> Iterator[Evidence]:
         for key, requested in args.items():
             if not _is_identifier(key) or isinstance(requested, (dict, list)):
                 continue
-            returned = [record[key] for record in records if key in record]
+            holders = [number for number, record in enumerate(records) if key in record]
+            returned = [records[number][key] for number in holders]
             if returned and all(str(value) != str(requested) for value in returned):
                 yield Evidence(EvidenceKind.ID_MISMATCH, step["index"], step["tool"],
-                               f"запрошен {key}={requested!r}, получено {returned[0]!r}")
+                               f"запрошен {key}={requested!r}, получено {returned[0]!r}",
+                               records=tuple(holders), field=key)
 
 
 #: Все правила по порядку. Порядок влияет только на порядок улик в отчёте.
