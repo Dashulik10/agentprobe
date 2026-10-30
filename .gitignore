@@ -8,6 +8,8 @@ __pycache__/
 
 data/*
 !data/.gitkeep
+# Ручная разметка — единственные данные, которые нельзя собрать заново.
+!data/gold/
 
 models/
 *.safetensors

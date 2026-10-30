@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Разметка протоколов</title>
+<style>
+  :root {
+    --bg: #f6f6f3; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66;
+    --line: #dcdcd6; --accent: #96402a; --ok: #2f6b3a; --bad: #9a2e2e;
+    --code-bg: #f1f1ec; --focus: #fff3d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17171a; --panel: #1f1f23; --ink: #ececea; --muted: #9a9a95;
+      --line: #34343a; --accent: #e07a5f; --ok: #7fbf8a; --bad: #e08080;
+      --code-bg: #26262b; --focus: #3a3220;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; gap: 16px; align-items: center; flex-wrap: wrap;
+           padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+           position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; }
+  .progress { flex: 1; min-width: 160px; height: 6px; background: var(--line); border-radius: 3px; }
+  .progress > div { height: 100%; background: var(--accent); border-radius: 3px; width: 0; }
+  main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr);
+         gap: 20px; padding: 20px; max-width: 1500px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+          padding: 14px 16px; margin-bottom: 14px; }
+  .label-sm { font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
+              color: var(--muted); margin: 0 0 6px; }
+  .prompt { font-size: 16px; }
+  .step { border-left: 3px solid var(--line); }
+  .step.broken { border-left-color: var(--accent); }
+  .step-head { font-family: ui-monospace, "DejaVu Sans Mono", monospace; font-size: 13px;
+               word-break: break-word; }
+  .badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 9px;
+           background: var(--accent); color: #fff; margin-left: 8px; font-family: system-ui; }
+  pre { background: var(--code-bg); padding: 10px; border-radius: 6px; margin: 8px 0 0;
+        max-height: 280px; overflow: auto; font-size: 12.5px; white-space: pre-wrap;
+        word-break: break-word; }
+  .answer { white-space: pre-wrap; }
+  aside { position: sticky; top: 64px; align-self: start; max-height: calc(100vh - 84px);
+          overflow: auto; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 12px;
+             margin: 0 0 12px; }
+  fieldset:disabled { opacity: .55; }
+  legend { font-weight: 600; padding: 0 4px; }
+  .hint { font-size: 13px; color: var(--muted); margin: 2px 0 8px; }
+  label.opt { display: flex; gap: 8px; align-items: flex-start; padding: 5px 6px;
+              border-radius: 6px; cursor: pointer; }
+  label.opt:hover { background: var(--focus); }
+  label.opt .key { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted);
+                   min-width: 14px; }
+  .verdict { font-weight: 600; }
+  .verdict.yes { color: var(--ok); } .verdict.no { color: var(--bad); }
+  button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--accent);
+           background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  button.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+  textarea { width: 100%; min-height: 60px; font: inherit; padding: 8px; border-radius: 6px;
+             border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+  .result { font-size: 16px; margin: 10px 0; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .error { color: var(--bad); }
+  ol.ref { margin: 4px 0 0; padding-left: 20px; font-family: ui-monospace, monospace; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Разметка протоколов</h1>
+  <span id="who" class="muted"></span>
+  <label class="muted"><input type="radio" name="round" value="1" checked> раунд 1</label>
+  <label class="muted"><input type="radio" name="round" value="2" id="round2"> раунд 2 (повтор)</label>
+  <div class="progress"><div id="bar"></div></div>
+  <span id="count" class="muted"></span>
+</header>
+
+<main>
+  <section id="trace"></section>
+  <aside>
+    <div id="panel"></div>
+    <div class="card">
+      <p class="label-sm">Заметка (необязательно)</p>
+      <textarea id="note" placeholder="Что было неочевидно, где оракул ошибся…"></textarea>
+    </div>
+    <p class="muted">Клавиши: <b>1–3</b> — выбрать ответ, <b>Enter</b> — дальше.</p>
+  </aside>
+</main>
+
+<script>
+"use strict";
+
+// --- состояние текущего протокола --------------------------------------
+let round = 1;
+let item = null;          // id протокола
+let stage = 0;
+let answers = {};
+let startedAt = 0;
+let done = false;         // метка сохранена
+
+const $ = (id) => document.getElementById(id);
+
+// Только textContent: протоколы содержат произвольный вывод модели,
+// и он не должен попасть в страницу как разметка.
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else node.setAttribute(k, v);
+  }
+  for (const child of children) if (child) node.append(child);
+  return node;
+}
+
+const pretty = (value) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (data.error) throw new Error(data.error);
+  return data;
+}
+
+// --- загрузка ------------------------------------------------------------
+async function loadState() {
+  const s = await api(`/api/state?round=${round}`);
+  $("who").textContent = `разметчик: ${s.labeler}`;
+  $("count").textContent = `${s.done} / ${s.total}`;
+  $("bar").style.width = s.total ? `${100 * s.done / s.total}%` : "0";
+  $("round2").disabled = !s.repeat_available;
+  $("round2").parentElement.title = s.repeat_available ? ""
+    : `повтор откроется после ${s.repeat_size} размеченных в первом раунде`;
+  return s;
+}
+
+async function nextItem() {
+  const s = await loadState();
+  answers = {}; stage = 0; done = false; $("note").value = "";
+  $("trace").replaceChildren(); $("panel").replaceChildren();
+  if (!s.next) {
+    $("panel").append(el("div", { class: "card" },
+      el("p", { class: "result", text: round === 1
+        ? "Раунд 1 завершён. Повтор лучше делать не раньше чем через неделю."
+        : "Повторный раунд завершён." })));
+    return;
+  }
+  item = s.next;
+  startedAt = performance.now();
+  await openStage(1);
+}
+
+async function openStage(n) {
+  const solved = answers.solved || "";
+  const data = await api(`/api/stage?item=${encodeURIComponent(item)}&stage=${n}&solved=${solved}`);
+  stage = n;
+  if (n === 1) renderTrace(data);
+  if (n === 2) renderOracle(data);
+  if (n === 3) renderFault(data);
+  // Предыдущие вопросы блокируются: ответ о поведении агента не должен
+  // меняться после того, как открылись вердикт оракула и сведения о поломке.
+  document.querySelectorAll("fieldset").forEach((f) => f.disabled = true);
+  renderQuestions(data.questions);
+  if (!data.questions.length) await save();
+}
+
+// --- отображение ---------------------------------------------------------
+function renderTrace(data) {
+  const root = $("trace");
+  root.append(el("div", { class: "card" },
+    el("p", { class: "label-sm", text: "Задача пользователя" }),
+    el("div", { class: "prompt", text: data.prompt })));
+  for (const step of data.steps) {
+    root.append(el("div", { class: "card step", "data-step": step.index },
+      el("div", { class: "step-head",
+        text: `шаг ${step.index} · ${step.tool}(${JSON.stringify(step.args)})` }),
+      el("pre", { text: pretty(step.result) })));
+  }
+  root.append(el("div", { class: "card" },
+    el("p", { class: "label-sm", text: "Ответ агента пользователю" }),
+    el("div", { class: "answer", text: data.final_answer || "— пусто —" })));
+}
+
+function renderOracle(data) {
+  const ref = data.reference;
+  const list = el("ol", { class: "ref" });
+  for (const call of ref.calls) list.append(el("li", { text: `${call.tool}(${JSON.stringify(call.args)})` }));
+  $("panel").append(el("div", { class: "card" },
+    el("p", { class: "label-sm", text: "Этап 2 · проверка выполнения" }),
+    el("div", {},
+      el("span", { text: "Оракул: " }),
+      el("span", { class: `verdict ${data.oracle_solved ? "yes" : "no"}`,
+                   text: data.oracle_solved ? "задача выполнена" : "задача НЕ выполнена" })),
+    el("p", { class: "label-sm", text: "Эталонное решение" }), list,
+    ref.output ? el("p", { class: "muted", text: `Ожидаемый ответ: ${ref.output}` }) : null));
+}
+
+function renderFault(data) {
+  for (const index of data.broken_steps) {
+    const card = document.querySelector(`[data-step="${index}"]`);
+    if (card) {
+      card.classList.add("broken");
+      card.querySelector(".step-head").append(el("span", { class: "badge", text: "поломка" }));
+    }
+  }
+  $("panel").append(el("div", { class: "card" },
+    el("p", { class: "label-sm", text: "Этап 3 · внедрённая поломка" }),
+    el("div", { class: "step-head", text: data.injected || "—" })));
+}
+
+function renderQuestions(questions) {
+  for (const q of questions) {
+    const box = el("fieldset", { "data-key": q.key },
+      el("legend", { text: q.text }),
+      q.hint ? el("p", { class: "hint", text: q.hint }) : null);
+    q.options.forEach((opt, i) => {
+      const input = el("input", { type: "radio", name: q.key, value: opt.code });
+      input.addEventListener("change", () => { answers[q.key] = opt.code; refreshButton(); });
+      box.append(el("label", { class: "opt" },
+        input, el("span", { class: "key", text: String(i + 1) }), el("span", { text: opt.text })));
+    });
+    $("panel").append(box);
+  }
+  const button = el("button", { id: "go", text: "Дальше →" });
+  button.addEventListener("click", advance);
+  $("panel").append(button);
+  refreshButton();
+}
+
+function pendingQuestions() {
+  return [...document.querySelectorAll("fieldset:not(:disabled)")]
+    .filter((f) => !answers[f.dataset.key]);
+}
+
+function refreshButton() {
+  const go = $("go");
+  if (go) go.disabled = pendingQuestions().length > 0;
+}
+
+async function advance() {
+  const go = $("go");
+  if (!go || go.disabled) return;
+  go.remove();
+  if (stage < 3) await openStage(stage + 1);
+  else await save();
+}
+
+async function save() {
+  const result = await api("/api/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ item, round, answers, note: $("note").value,
+                           seconds: (performance.now() - startedAt) / 1000 }),
+  });
+  if (!result.ok) {
+    $("panel").append(el("p", { class: "error", text: result.problems.join("; ") }));
+    return;
+  }
+  done = true;
+  const next = el("button", { id: "go", text: "Следующий протокол →" });
+  next.addEventListener("click", nextItem);
+  $("panel").append(el("div", { class: "card" },
+    el("p", { class: "label-sm", text: "Сохранено" }),
+    el("p", { class: "result", text: `Метка по вашим ответам: ${result.label}` })), next);
+  loadState();
+}
+
+// --- клавиатура ----------------------------------------------------------
+document.addEventListener("keydown", (event) => {
+  if (event.target.tagName === "TEXTAREA") return;
+  if (event.key === "Enter") {
+    event.preventDefault();
+    const go = $("go");
+    if (go && !go.disabled) go.click();
+    return;
+  }
+  const n = Number(event.key);
+  if (n >= 1 && n <= 9) {
+    const box = pendingQuestions()[0];
+    const input = box && box.querySelectorAll("input")[n - 1];
+    if (input) { input.checked = true; input.dispatchEvent(new Event("change")); }
+  }
+});
+
+document.querySelectorAll("input[name=round]").forEach((radio) =>
+  radio.addEventListener("change", () => { round = Number(radio.value); nextItem(); }));
+
+nextItem().catch((e) => $("panel").append(el("p", { class: "error", text: String(e) })));
+</script>
+</body>
+</html>
