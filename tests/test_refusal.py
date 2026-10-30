@@ -12,7 +12,7 @@
 
 import unittest
 
-from agentprobe.harness.llm_agent import looks_like_refusal
+from agentprobe.core.signals import looks_like_refusal
 
 
 class RefusalMarkersTest(unittest.TestCase):
