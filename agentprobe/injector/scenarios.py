@@ -98,38 +98,85 @@ def _looks_like_timestamp(field_name: str) -> bool:
 
 def _to_camel_case(field_name: str) -> str:
     """
-    Превратить snake_case в camelCase.
+    Новое имя поля при переименовании — смена стиля именования.
 
-    Используется как новое имя поля при переименовании. Выбрано не
-    случайно: смена стиля именования — самый обычный вид реального
+    Выбрано не случайно: смена стиля — самый обычный вид реального
     изменения схемы, происходит при замене библиотеки сериализации
-    или переходе на другой слой API. Выглядит правдоподобнее, чем
-    искусственный суффикс.
+    или переходе на другой слой API.
 
-        invoice_id -> invoiceId
-        amount     -> amount_v2   (подчёркиваний нет, запасной вариант)
+        invoice_id -> invoiceId   (snake_case -> camelCase)
+        city       -> City        (однословное: смена регистра первой буквы,
+                                   так пишут сериализаторы .NET и Go)
+
+    Однословные поля раньше получали суффикс: city -> city_v2. Проверка
+    корпуса показала, что это подпись генератора: суффикс _v2 узнаётся
+    с первого взгляда, и детектор научился бы искать его, а не
+    расхождение схемы. Смена регистра такой подписи не оставляет —
+    улика остаётся одна, настоящая: поле называется не так, как ждали.
     """
     head, _, tail = field_name.partition("_")
-    if not tail:
-        return f"{field_name}_v2"
-    parts = tail.split("_")
-    return head + "".join(part.capitalize() for part in parts)
+    if tail:
+        parts = tail.split("_")
+        return head + "".join(part.capitalize() for part in parts)
+
+    first = field_name[:1]
+    renamed = (first.lower() if first.isupper() else first.upper()) + field_name[1:]
+    if renamed == field_name:
+        # Первый символ не буква — регистр не меняется. Случай редкий,
+        # и подпись тут неизбежна; лучше она, чем несработавшая мутация.
+        renamed = f"{field_name}Value"
+    return renamed
 
 
-def _shift_timestamp(value: Any) -> str:
+def _shift_timestamp(value: Any) -> str | None:
     """
-    Сдвинуть метку времени в прошлое.
+    Сдвинуть метку времени в прошлое, СОХРАНИВ ЕЁ ФОРМАТ.
 
-    Если значение не разбирается как дата, возвращается фиксированная
-    строка: улика всё равно останется — метка явно старая.
+    Формат сохраняется обязательно. Первая версия всегда возвращала
+    полную дату-время: из «2022-02-12» получалось «2021-12-02T00:00:00»,
+    а соседние записи оставались в формате даты. Детектор поймал бы
+    устаревание по смене формата — то есть по подписи генератора,
+    а не по возрасту данных. Настоящие устаревшие данные приходят
+    в том же формате, что и свежие; отличает их только значение.
+
+    Returns:
+        Сдвинутая метка в исходном формате или None, если значение
+        не разбирается как дата. Во втором случае сценарий не строится:
+        старую метку в том же формате получить нельзя, а подставить
+        метку другого формата значит оставить ложную улику.
     """
-    if isinstance(value, str):
-        try:
-            parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return (parsed - _STALE_SHIFT).isoformat()
-        except ValueError:
-            pass
-    return (datetime.datetime(2020, 1, 1) - _STALE_SHIFT).isoformat()
+    if not isinstance(value, str):
+        return None
+
+    # Только дата — и в ответ только дата.
+    try:
+        return (datetime.date.fromisoformat(value) - _STALE_SHIFT).isoformat()
+    except ValueError:
+        pass
+
+    # Дата со временем: сохраняем разделитель и обозначение UTC.
+    zulu = value.endswith("Z")
+    try:
+        parsed = datetime.datetime.fromisoformat(value[:-1] + "+00:00" if zulu else value)
+    except ValueError:
+        return None
+    separator = " " if (" " in value and "T" not in value) else "T"
+    shifted = (parsed - _STALE_SHIFT).isoformat(sep=separator)
+    return shifted.replace("+00:00", "Z") if zulu else shifted
+
+
+def _stale_number(value: int | float) -> int | float:
+    """
+    Правдоподобное устаревшее число того же типа, что и исходное.
+
+    Тип сохраняется по той же причине, что и формат метки времени:
+    целое, ставшее дробным, — подпись генератора, а не устаревание.
+    """
+    stale = value * _STALE_FACTOR
+    if isinstance(value, int):
+        stale = int(round(stale))
+        return stale if stale != value else value + 1
+    return round(stale, 2)
 
 
 @dataclass
@@ -331,13 +378,27 @@ class ScenarioGenerator:
             # Устаревшее значение — только если есть куда положить улику.
             # Само поле с меткой времени не состариваем: подменять дату
             # на дату бессмысленно.
-            if timestamp_field is not None and field_name != timestamp_field:
+            #
+            # Идентификаторы не состариваем тоже: у идентификатора нет
+            # «свежести», устаревшей бывает сумма или остаток, а не номер
+            # записи. Первая версия этого не учитывала, и все 11 сценариев
+            # stale_value в плане пришлись на поле id — с дробными
+            # значениями вроде 1.5, которых в природе не бывает.
+            stale_timestamp = (
+                _shift_timestamp(whole_result[timestamp_field])
+                if timestamp_field is not None else None
+            )
+            if (
+                stale_timestamp is not None
+                and field_name != timestamp_field
+                and not _looks_like_id(field_name)
+            ):
                 scenarios.append(
                     self._make(tool, field_name, "stale_value", {
                         "field": field_name,
-                        "stale_value": round(value * _STALE_FACTOR, 2),
+                        "stale_value": _stale_number(value),
                         "timestamp_field": timestamp_field,
-                        "stale_timestamp": _shift_timestamp(whole_result[timestamp_field]),
+                        "stale_timestamp": stale_timestamp,
                     })
                 )
 
@@ -415,6 +476,7 @@ def sample_scenarios(
     scenarios: list[Scenario],
     limit: int,
     seed: int = 0,
+    key: str = "",
 ) -> list[Scenario]:
     """
     Отобрать подмножество сценариев, соблюдая разнообразие типов.
@@ -432,19 +494,40 @@ def sample_scenarios(
     при том же seed получается тот же набор. Это условие
     воспроизводимости — без него корпус, собранный сегодня, нельзя
     было бы пересобрать завтра.
+
+    СВОЁ ЗЕРНО НА КАЖДУЮ ПАРУ «КЛЮЧ, ТИП»
+    -------------------------------------
+    Генератор случайных чисел создаётся отдельно для каждого типа
+    мутаций и зависит от ключа — обычно идентификатора задачи.
+
+    Первая версия заводила один генератор с одним и тем же зерном
+    на каждый вызов. Вызовы для разных задач поэтому перемешивали
+    группы одинакового размера ОДИНАКОВО: «случайный» выбор был
+    полностью скоррелирован между задачами. Вскрылось на stale_value:
+    в пуле каждой задачи было два варианта — сумма и идентификатор, —
+    и все 11 задач выбрали идентификатор.
+
+    Отдельный генератор на тип даёт и второе свойство: изменение пула
+    одного типа не перетасовывает выбор по остальным. Иначе исправление
+    одной мутации меняло бы весь план.
+
+    Args:
+        key: что отличает этот вызов от других с тем же seed —
+            идентификатор задачи. Без него задачи снова начнут
+            выбирать одинаково.
     """
     if limit >= len(scenarios):
         return list(scenarios)
 
-    rng = random.Random(seed)
-
-    # Раскладываем по типам, внутри каждого перемешиваем.
+    # Раскладываем по типам, внутри каждого перемешиваем своим генератором.
+    # Строковое зерно детерминировано между запусками: Random хеширует
+    # строку через SHA-512, а не через hash(), зависящий от PYTHONHASHSEED.
     by_kind: dict[str, list[Scenario]] = {}
     for scenario in scenarios:
         by_kind.setdefault(scenario.kind, []).append(scenario)
-    for group in by_kind.values():
+    for kind, group in by_kind.items():
         group.sort(key=lambda s: s.scenario_id)   # стабильная основа
-        rng.shuffle(group)
+        random.Random(f"{seed}:{key}:{kind}").shuffle(group)
 
     # Типы, которых нет в списке приоритетов, идут в конце — чтобы
     # добавление новой мутации не выпадало из выборки молча.

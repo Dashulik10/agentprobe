@@ -252,7 +252,8 @@ def build_plan(
         reference_trace = run_task(task, planner_agent_factory(task))
         scenarios = generator.generate(reference_trace)
 
-        for scenario in sample_scenarios(scenarios, scenarios_per_task, seed=seed):
+        for scenario in sample_scenarios(scenarios, scenarios_per_task,
+                                         seed=seed, key=task.task_id):
             plan.append(RunSpec(task_id=task.task_id, scenario=scenario))
 
     return plan
