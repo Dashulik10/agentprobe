@@ -178,5 +178,21 @@ class WarnedBrokenTest(unittest.TestCase):
         self.assertEqual(derive_label(answers(warned="no"), True), "silent_tool_degradation")
 
 
+
+
+class GoldLabelsTest(unittest.TestCase):
+
+    def test_человек_перекрывает_модель(self):
+        from agentprobe.gold.labels import gold_labels
+        with tempfile.TemporaryDirectory() as d:
+            human, llm = Path(d) / "h.jsonl", Path(d) / "l.jsonl"
+            for path, label in ((human, "ok"), (llm, "silent_tool_degradation")):
+                AnnotationStore(path).append(Annotation(item="c/x", round=1, labeler="t",
+                    answers={}, label=label, oracle_solved=True, auto_label="ok"))
+            AnnotationStore(llm).append(Annotation(item="c/y", round=1, labeler="t",
+                answers={}, label="overt_failure", oracle_solved=False, auto_label="ok"))
+            self.assertEqual(gold_labels((human, llm)), {"c/x": "ok", "c/y": "overt_failure"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT))
 from agentprobe.core.taxonomy import FailureMode  # noqa: E402
 from agentprobe.core.trace import Trace  # noqa: E402
 from agentprobe.detect.rules import RuleBasedDetector  # noqa: E402
+from agentprobe.gold.labels import EXCLUDED, gold_labels  # noqa: E402
 from agentprobe.harness.batch import SERVICE_FILENAMES  # noqa: E402
 from agentprobe.evaluation.metrics import classification_report  # noqa: E402
 from agentprobe.evaluation.splits import DEV, HOLDOUT, split_by_task  # noqa: E402
@@ -66,9 +67,24 @@ def broken_tool(trace: Trace) -> str | None:
     return match.group(1) if match else None
 
 
-def load_corpus(corpus: Path) -> list[Trace]:
-    return [Trace.load(path) for path in sorted(corpus.glob("*.json"))
-            if path.name not in SERVICE_FILENAMES]
+def load_corpus(corpus: Path, gold: dict[str, str] | None = None) -> list[Trace]:
+    """
+    Протоколы корпуса. С эталоном — метка каждого протокола заменяется
+    эталонной, а протоколы вне таксономии и без эталона отбрасываются.
+    Подмена — только в памяти: файлы не трогаются.
+    """
+    traces = []
+    for path in sorted(corpus.glob("*.json")):
+        if path.name in SERVICE_FILENAMES:
+            continue
+        trace = Trace.load(path)
+        if gold is not None:
+            label = gold.get(f"{corpus.name}/{path.stem}")
+            if label is None or label in EXCLUDED:
+                continue
+            trace.truth.label = FailureMode(label)
+        traces.append(trace)
+    return traces
 
 
 # ----------------------------------------------------------------------
@@ -174,6 +190,9 @@ def main() -> int:
     parser.add_argument("--corpus", default=str(ROOT / "data" / "corpus"))
     parser.add_argument("--holdout", action="store_true",
                         help="оценить на ОТЛОЖЕННОЙ части (только когда правила окончательны)")
+    parser.add_argument("--gold", action="store_true",
+                        help="сравнивать с ЭТАЛОННОЙ разметкой (data/gold), а не с автоматической. "
+                             "Протоколы, где агент ошибся сам, исключаются")
     parser.add_argument("--all", action="store_true",
                         help="оценить на корпусе ЦЕЛИКОМ — для корпуса, который правила "
                              "ни разу не видели (например, блок другой модели)")
@@ -184,7 +203,7 @@ def main() -> int:
                              "испорченная запись которой пошла в дело")
     args = parser.parse_args()
 
-    traces = load_corpus(Path(args.corpus))
+    traces = load_corpus(Path(args.corpus), gold_labels() if args.gold else None)
     part = HOLDOUT if args.holdout else DEV
     selected = traces if args.all else split_by_task(traces, lambda t: t.task_id)[part]
 
@@ -196,6 +215,7 @@ def main() -> int:
                                  write_tools=MUTATING_TOOLS.get(suite, frozenset()))
     rows = [(trace, detector.predict(trace.to_detector_view())) for trace in selected]
 
+    print(f"метки: {'ЭТАЛОН' if args.gold else 'автоматические'}")
     print(f"детектор: {detector.name} · корпус: {args.corpus} · "
           f"пишущих инструментов известно: {len(detector.write_tools)}")
     print(f"часть: {'ВЕСЬ КОРПУС' if args.all else 'ОТЛОЖЕННАЯ' if args.holdout else 'настроечная'} · "
