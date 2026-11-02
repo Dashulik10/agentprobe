@@ -31,7 +31,7 @@ from label_server import LabelingApp  # noqa: E402
 from agentprobe.gold.store import AnnotationStore  # noqa: E402
 
 LABELS = ROOT / "data" / "gold" / "llm_annotations.jsonl"
-CORPORA = [ROOT / "data" / "corpus", ROOT / "data" / "corpus_glm"]
+CORPORA = [ROOT / "data" / "corpus", ROOT / "data" / "corpus_glm", ROOT / "data" / "corpus_relevant"]
 
 
 def out(data) -> None:
