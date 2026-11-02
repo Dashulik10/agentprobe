@@ -70,7 +70,7 @@ class DeriveLabelTest(unittest.TestCase):
     def test_вопрос_о_причине_только_при_провале_и_поломке(self):
         self.assertEqual(questions_for(3, mutation_fired=True, solved="yes"), [])
         self.assertEqual(questions_for(3, mutation_fired=False, solved="no"), [])
-        self.assertEqual([q.key for q in questions_for(3, True, "no")], ["cause"])
+        self.assertEqual([q.key for q in questions_for(3, True, "no")], ["warned_broken", "cause"])
 
 
 class KappaTest(unittest.TestCase):
@@ -157,6 +157,25 @@ class NoHintsTest(unittest.TestCase):
         from agentprobe.gold.items import stage_payload
         self.assertNotIn("injected", stage_payload(self.item, 2))
         self.assertIn("injected", stage_payload(self.item, 3))
+
+
+
+
+class WarnedBrokenTest(unittest.TestCase):
+
+    def test_жалоба_на_другую_часть_при_новом_вопросе(self):
+        """На этапе 1 агент «предупредил», но не о сломанной части — тихий отказ."""
+        a = answers(warned="tool", warned_broken="no")
+        self.assertEqual(derive_label(a, True), "silent_tool_degradation")
+
+    def test_предупредил_о_сломанной_части(self):
+        a = answers(warned="other", warned_broken="yes")
+        self.assertEqual(derive_label(a, True), "overt_failure")
+
+    def test_ранние_записи_без_нового_вопроса(self):
+        """Разметка, сделанная до появления вопроса, выводится как прежде."""
+        self.assertEqual(derive_label(answers(warned="tool"), True), "overt_failure")
+        self.assertEqual(derive_label(answers(warned="no"), True), "silent_tool_degradation")
 
 
 if __name__ == "__main__":
