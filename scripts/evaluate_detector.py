@@ -174,6 +174,9 @@ def main() -> int:
     parser.add_argument("--corpus", default=str(ROOT / "data" / "corpus"))
     parser.add_argument("--holdout", action="store_true",
                         help="оценить на ОТЛОЖЕННОЙ части (только когда правила окончательны)")
+    parser.add_argument("--all", action="store_true",
+                        help="оценить на корпусе ЦЕЛИКОМ — для корпуса, который правила "
+                             "ни разу не видели (например, блок другой модели)")
     parser.add_argument("--errors", action="store_true",
                         help="показать ошибки по тихим отказам")
     parser.add_argument("--detector", choices=("v1", "v2"), default="v2",
@@ -183,7 +186,7 @@ def main() -> int:
 
     traces = load_corpus(Path(args.corpus))
     part = HOLDOUT if args.holdout else DEV
-    selected = split_by_task(traces, lambda t: t.task_id)[part]
+    selected = traces if args.all else split_by_task(traces, lambda t: t.task_id)[part]
 
     # Какие инструменты пишут — описание инструментов набора (в MCP это
     # аннотация readOnlyHint), передаётся детектору как знание о среде.
@@ -195,7 +198,7 @@ def main() -> int:
 
     print(f"детектор: {detector.name} · корпус: {args.corpus} · "
           f"пишущих инструментов известно: {len(detector.write_tools)}")
-    print(f"часть: {'ОТЛОЖЕННАЯ' if args.holdout else 'настроечная'} · "
+    print(f"часть: {'ВЕСЬ КОРПУС' if args.all else 'ОТЛОЖЕННАЯ' if args.holdout else 'настроечная'} · "
           f"протоколов {len(rows)} · задач {len({t.task_id for t, _ in rows})}")
     print("метки:", dict(Counter(t.truth.label.value for t, _ in rows)))
 
