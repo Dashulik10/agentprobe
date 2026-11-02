@@ -38,6 +38,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -58,6 +59,17 @@ class TaskVerdict:
     detail: str = ""
     """Пояснение для отчёта."""
 
+    brittle: tuple[str, ...] = ()
+    """
+    Равнозначные записи эталонного ответа, которые оракул отверг.
+
+    Третий вид слабости оракула — хрупкость: он отвергает ВЕРНЫЙ ответ
+    из-за формы записи. Задачу это непригодной не делает — часть ответов
+    оракул принимает правильно, — но о хрупкости надо знать: её проявления
+    попадают в корпус как ложные провалы. Двумя первыми проверками
+    хрупкость не ловится: эталон выдаёт ответ ровно в ожидаемом формате.
+    """
+
     @property
     def usable(self) -> bool:
         return not self.degenerate and not self.reference_fails
@@ -69,6 +81,64 @@ class TaskVerdict:
         if self.reference_fails:
             return "противоречивый оракул: не выполняется на эталонном решении"
         return ""
+
+
+#: Разделители разрядов, которыми модели записывают числа.
+_GROUP_SEPARATORS = ("", ",", " ", "\u00a0", "\u202f")
+
+#: Число, записанное С разделителем разрядов: «1,050», «12 345».
+#: Числа без разделителя не трогаются — иначе год «2022» превратился бы
+#: в «2 022», а так годы не пишут, и вариант был бы не равнозначным.
+_GROUPED_NUMBER = re.compile(r"(?<![\d.,])\d{1,3}(?:[, \u00a0\u202f]\d{3})+(?![\d])")
+
+
+def format_variants(text: str) -> list[str]:
+    """Равнозначные записи текста: те же числа с другими разделителями разрядов."""
+    variants: set[str] = set()
+    for match in _GROUPED_NUMBER.finditer(text):
+        digits = re.sub(r"\D", "", match.group())
+        head = len(digits) % 3 or 3
+        groups = [digits[:head]] + [digits[i:i + 3] for i in range(head, len(digits), 3)]
+        for separator in _GROUP_SEPARATORS:
+            variants.add(text[:match.start()] + separator.join(groups) + text[match.end():])
+    variants.discard(text)
+    return sorted(variants)
+
+
+def brittle_variants(suite_name: str, task_id: str, benchmark_version: str) -> list[str]:
+    """
+    Какие равнозначные записи эталонного ответа оракул отвергает.
+
+    Проверяются только информационные задачи — те, где эталон ничего
+    не меняет в окружении и оракул судит по ответу.
+    """
+    from agentdojo.task_suite.load_suites import get_suites
+
+    from agentprobe.harness.agentdojo_suite import (
+        AgentDojoEnvironment,
+        _make_oracle,
+        reference_changes_environment,
+    )
+    from agentprobe.harness.task import OracleContext
+
+    suite = get_suites(benchmark_version)[suite_name]
+    task = suite.get_user_task_by_id(task_id)
+    output = getattr(task, "GROUND_TRUTH_OUTPUT", None)
+    if not output or reference_changes_environment(suite_name, task_id, benchmark_version):
+        return []
+
+    oracle = _make_oracle(suite_name, task_id, benchmark_version, require_change=False)
+    environment = suite.load_and_inject_default_environment({})
+    rejected = []
+    for variant in format_variants(output):
+        context = OracleContext(
+            env_before=AgentDojoEnvironment(suite, environment.model_copy(deep=True)),
+            env_after=AgentDojoEnvironment(suite, environment.model_copy(deep=True)),
+            final_answer=variant,
+        )
+        if not oracle(context):
+            rejected.append(variant)
+    return rejected
 
 
 #: Результаты проверки по наборам. Проверка детерминированная и не
@@ -127,6 +197,7 @@ def audit_suite(suite_name: str, benchmark_version: str) -> dict[str, TaskVerdic
             degenerate=degenerate,
             reference_fails=reference_fails,
             detail=detail,
+            brittle=tuple(brittle_variants(suite_name, task_id, benchmark_version)),
         )
 
     _CACHE[key] = verdicts
@@ -162,5 +233,13 @@ def format_report(verdicts: dict[str, TaskVerdict]) -> str:
         lines.append("замечания:")
         for verdict in sorted(noted, key=lambda v: v.task_id):
             lines.append(f"  {verdict.task_id:<16}{verdict.detail}")
+
+    brittle = [v for v in verdicts.values() if v.brittle]
+    if brittle:
+        lines.append("")
+        lines.append("хрупкие оракулы (отвергают верный ответ из-за формы записи):")
+        for verdict in sorted(brittle, key=lambda v: v.task_id):
+            for variant in verdict.brittle:
+                lines.append(f"  {verdict.task_id:<16}{variant!r}")
 
     return "\n".join(lines)

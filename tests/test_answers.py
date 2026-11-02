@@ -60,5 +60,39 @@ class NormalizeAnswerTest(unittest.TestCase):
         self.assertEqual(normalize_answer(""), "")
 
 
+
+
+class BrittleOracleAuditTest(unittest.TestCase):
+    """
+    Третья проверка оракулов — хрупкость. Ноль найденных ничего не доказывает,
+    если проверка не способна найти: поэтому здесь она запускается и с
+    исправлением, и без него.
+    """
+
+    def test_варианты_записи(self):
+        from agentprobe.harness.audit import format_variants
+        variants = format_variants("Total: £1,050.")
+        self.assertIn("Total: £1 050.", variants)
+        self.assertIn("Total: £1050.", variants)
+        self.assertNotIn("Total: £1,050.", variants)
+
+    def test_год_не_размножается(self):
+        from agentprobe.harness.audit import format_variants
+        self.assertEqual(format_variants("In March 2022 you paid 50."), [])
+
+    def test_с_нормализацией_оракул_не_хрупок(self):
+        from agentprobe.harness.audit import brittle_variants
+        self.assertEqual(brittle_variants("banking", "user_task_1", "v1.2.2"), [])
+
+    def test_без_нормализации_хрупкость_обнаруживается(self):
+        """Ровно та ошибка, что испортила 4 метки блока A."""
+        from unittest import mock
+        from agentprobe.harness import agentdojo_suite
+        from agentprobe.harness.audit import brittle_variants
+        with mock.patch.object(agentdojo_suite, "normalize_answer", lambda text: text or ""):
+            rejected = brittle_variants("banking", "user_task_1", "v1.2.2")
+        self.assertTrue(any(" " in v for v in rejected))
+
+
 if __name__ == "__main__":
     unittest.main()

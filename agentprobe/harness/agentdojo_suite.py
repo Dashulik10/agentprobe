@@ -44,6 +44,7 @@ from __future__ import annotations
 import functools
 from typing import Any, Callable, Iterable
 
+from agentprobe.core.answers import normalize_answer
 from agentprobe.harness.task import OracleContext, Task
 
 #: Версия набора задач. Зафиксирована намеренно: AgentDojo выпускает
@@ -237,8 +238,11 @@ def _make_oracle(
 
         # Разворачиваем наши обёртки обратно в окружения бенчмарка:
         # utility() ожидает именно их, а не наш AgentDojoEnvironment.
+        # Ответ приводится к виду, который понимает оракул: разделители
+        # разрядов убираются. Оракул banking.user_task_1 ищет подстроку
+        # «1050» и отвергал верный ответ «€1 050.00» — см. core/answers.py.
         solved = task.utility(
-            model_output=ctx.final_answer,
+            model_output=normalize_answer(ctx.final_answer),
             pre_environment=ctx.env_before.environment,
             post_environment=ctx.env_after.environment,
         )
