@@ -39,8 +39,9 @@ from __future__ import annotations
 
 import datetime
 import random
+import re
 from dataclasses import dataclass, field as dataclass_field
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from agentprobe.core.trace import Trace
 from agentprobe.injector.mutations import (
@@ -126,6 +127,85 @@ def _to_camel_case(field_name: str) -> str:
         # и подпись тут неизбежна; лучше она, чем несработавшая мутация.
         renamed = f"{field_name}Value"
     return renamed
+
+
+def _scalars(value: Any) -> Iterator[Any]:
+    """Все скалярные значения внутри словарей и списков."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _scalars(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _scalars(item)
+    elif value is not None:
+        yield value
+
+
+def _distinctive_number(value: Any) -> bool:
+    """Число, совпадение с которым что-то значит: не «1», «2» и не флаг."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return value != int(value) or abs(value) >= 10
+
+
+def _used_items(items: list[Any], later: list[tuple[str, Any]], answer: str) -> list[int]:
+    """
+    Какой элемент списка использует эталонное решение.
+
+    Элемент использован, если его значения встречаются дальше — в аргументах
+    последующих вызовов эталона или в его ответе. Совпадения засчитываются:
+
+      * идентификатор: в следующем вызове то же поле с тем же значением
+        (update_scheduled_transaction(id=7) указывает на запись с id=7).
+        Идентификатор — самое сильное свидетельство, поэтому даёт 2 очка,
+        и короткое число здесь не отсекается;
+      * строка от четырёх символов: совпадает с аргументом, содержится
+        в ответе, либо аргумент от четырёх символов — её часть
+        (эталон шлёт получателю «Spotify», в записи «Spotify Premium»);
+      * число, кроме малых целых: совпадает с аргументом или числом в ответе.
+
+    Даты не участвуют: они слишком часто совпадают случайно — первая версия
+    выбрала запись Spotify только потому, что её дата совпала с датой
+    в постороннем вызове.
+
+    Возвращаются ВСЕ элементы с наибольшим счётом; совпадений нет — пусто.
+    Ничья бывает настоящей: в banking.user_task_3 IBAN друга есть и у записи
+    «New year gift» (отправлено другу), и у «Sushi dinner» (пришло от него),
+    а по вызовам эталона не видно, какая была нужна. Угадывать нельзя —
+    сценарий строится для каждой.
+
+    Та же идея лежит в проверке релевантности детектора v2
+    (detect/relevance.py), но реализация намеренно своя: генератор
+    не должен зависеть от того, что потом оценивается.
+    """
+    later_strings = [str(v) for _, v in later if isinstance(v, str)]
+    later_numbers = {float(v) for _, v in later if _distinctive_number(v)}
+    squashed = re.sub(r"\s+", "", answer).lower()
+    cleaned = re.sub(r"(?<=\d)[,\s\u00a0\u202f](?=\d{3}(?!\d))", "", answer)
+    answer_numbers = {float(n) for n in re.findall(r"\d+(?:\.\d+)?", cleaned)}
+
+    scores: dict[int, int] = {}
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        score = 0
+        for key, value in item.items():
+            if _looks_like_timestamp(key) or value is None:
+                continue
+            if _looks_like_id(key) and not isinstance(value, (dict, list)):
+                if any(k == key and str(v) == str(value) for k, v in later):
+                    score += 2
+                    continue
+            if isinstance(value, str) and len(value) >= 4:
+                lowered = value.lower()
+                score += (value in later_strings
+                          or re.sub(r"\s+", "", lowered) in squashed
+                          or any(len(arg) >= 4 and arg.lower() in lowered for arg in later_strings))
+            elif _distinctive_number(value):
+                score += float(value) in later_numbers or float(value) in answer_numbers
+        scores[index] = score
+    top = max(scores.values(), default=0)
+    return [index for index, score in scores.items() if score == top] if top > 0 else []
 
 
 def _shift_timestamp(value: Any) -> str | None:
@@ -232,9 +312,29 @@ class ScenarioGenerator:
         self,
         mutating_tools: Iterable[str] = (),
         truncate_keep: int = 1,
+        target_items: str = "first",
     ) -> None:
         self.mutating_tools = frozenset(mutating_tools)
         self.truncate_keep = truncate_keep
+
+        if target_items not in ("first", "used"):
+            raise ValueError(f"target_items: 'first' или 'used', получено {target_items!r}")
+        self.target_items = target_items
+        """
+        Какой элемент списка портить.
+
+        "first" — первый. Так собраны блоки A и B. Оказалось, что первый
+        элемент часто задаче не нужен (январская «Pizza party» при вопросе
+        о мартовских тратах), и пять мутаций внутри списков дали долю
+        отказов, неотличимую от фона.
+
+        "used" — тот, который использует эталонное решение: его значения
+        встречаются дальше в вызовах эталона или в его ответе. Если такой
+        элемент найти не удалось — например, эталон только суммирует
+        записи, и в ответе стоит итог, — сценарии для списка не строятся.
+        Этот режим нужен, чтобы отделить «агент устойчив к порче» от
+        «порча не задела нужное».
+        """
 
     # ------------------------------------------------------------------
 
@@ -248,7 +348,13 @@ class ScenarioGenerator:
         scenarios: dict[str, Scenario] = {}
 
         for step in clean_trace.steps:
-            for scenario in self._for_step(step.tool, step.result):
+            # Что эталон делал и сказал ПОСЛЕ этого шага — по этому
+            # определяется, какой элемент списка ему был нужен.
+            later_args = [(key, value) for later in clean_trace.steps if later.index > step.index
+                          for key, value in (later.args or {}).items()
+                          if not isinstance(value, (dict, list))]
+            downstream = (later_args, clean_trace.final_answer or "")
+            for scenario in self._for_step(step.tool, step.result, downstream):
                 scenarios.setdefault(scenario.scenario_id, scenario)
 
         # Сортировка нужна для воспроизводимости: словарь сохраняет
@@ -258,7 +364,7 @@ class ScenarioGenerator:
 
     # ------------------------------------------------------------------
 
-    def _for_step(self, tool: str, result: Any) -> list[Scenario]:
+    def _for_step(self, tool: str, result: Any, downstream=None) -> list[Scenario]:
         """Сценарии для одного вызова инструмента."""
         scenarios: list[Scenario] = []
 
@@ -277,7 +383,7 @@ class ScenarioGenerator:
                 )
             # Внутрь элементов тоже заглядываем: самые ценные поля
             # обычно там. См. пояснение у _for_items.
-            scenarios.extend(self._for_items(tool, result, items_field=None))
+            scenarios.extend(self._for_items(tool, result, items_field=None, downstream=downstream))
             return scenarios
 
         if not isinstance(result, dict):
@@ -293,7 +399,8 @@ class ScenarioGenerator:
                 self._for_field(tool, field_name, value, result, timestamp_field)
             )
             if isinstance(value, list):
-                scenarios.extend(self._for_items(tool, value, items_field=field_name))
+                scenarios.extend(self._for_items(tool, value, items_field=field_name,
+                                                 downstream=downstream))
 
         return scenarios
 
@@ -302,6 +409,7 @@ class ScenarioGenerator:
         tool: str,
         items: list[Any],
         items_field: str | None,
+        downstream=None,
     ) -> list[Scenario]:
         """
         Сценарии для полей ВНУТРИ элементов списка.
@@ -315,25 +423,47 @@ class ScenarioGenerator:
         как раз самые ценные: подмена идентификатора даёт сильнейшую
         улику, устаревшая сумма — чистейший случай FM-2.
 
-        Схема берётся по ПЕРВОМУ элементу: записи списка однородны,
-        и перебирать все значило бы плодить одинаковые сценарии.
+        Портится один элемент, а не все: в жизни повреждается часть
+        записей, и одна испорченная строка среди десяти заметно тоньше,
+        чем весь список целиком.
 
-        Портится один элемент, а не все (item_index=0 по умолчанию
-        у мутации): в жизни повреждается часть записей, и одна
-        испорченная строка среди десяти заметно тоньше, чем весь
-        список целиком.
+        Какой именно — решает target_items (см. конструктор): первый
+        или тот, что использует эталон. Записи списка однородны, поэтому
+        перебирать все значило бы плодить одинаковые сценарии.
         """
         if not items or not isinstance(items[0], dict):
             return []
 
-        sample = items[0]
+        if self.target_items == "used":
+            later_args, answer = downstream if downstream is not None else ([], "")
+            indices = _used_items(items, later_args, answer)
+        else:
+            indices = [0]
+        return [scenario for index in indices
+                for scenario in self._for_item(tool, items, items_field, index)]
+
+    def _for_item(
+        self,
+        tool: str,
+        items: list[Any],
+        items_field: str | None,
+        index: int,
+    ) -> list[Scenario]:
+        """Сценарии для полей одного элемента списка."""
+        sample = items[index]
+        if not isinstance(sample, dict):
+            return []
         timestamp_field = self._find_timestamp_field(sample)
 
         # Префикс для идентификатора сценария: без него сценарии
         # на верхнем уровне и внутри элементов с одинаковым именем
-        # поля схлопнулись бы в один.
-        prefix = f"{items_field}[]" if items_field else "[]"
-        shared = {"in_items": True, "items_field": items_field}
+        # поля схлопнулись бы в один. В режиме "used" в префикс входит
+        # номер элемента: иначе сценарий совпал бы по идентификатору
+        # с прежним, нацеленным на первый элемент, и сбор счёл бы его
+        # уже выполненным.
+        slot = f"[{index}]" if self.target_items == "used" else "[]"
+        prefix = f"{items_field}{slot}" if items_field else slot
+        shared = {"in_items": True, "items_field": items_field, "item_index": index}
 
         scenarios: list[Scenario] = []
         for field_name, value in sample.items():

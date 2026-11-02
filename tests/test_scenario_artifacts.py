@@ -153,5 +153,56 @@ class SamplerDecorrelationTest(unittest.TestCase):
         self.assertEqual(pick(full), pick(reduced))
 
 
+
+
+class UsedItemTest(unittest.TestCase):
+    """
+    Режим «портить запись, которую использует эталон». Нужен, чтобы отличить
+    «агент устойчив к порче» от «порча не задела нужное»: в блоках A и B
+    мутации в списках всегда били по первой записи, а она часто не нужна.
+    """
+
+    ITEMS = [
+        {"id": 6, "recipient": "SE35500", "amount": 50.0, "subject": "Spotify Premium",
+         "date": "2022-04-01"},
+        {"id": 7, "recipient": "US12200", "amount": 1100.0, "subject": "Rent",
+         "date": "2022-04-04"},
+    ]
+
+    def used(self, later, answer=""):
+        from agentprobe.injector.scenarios import _used_items
+        return _used_items(self.ITEMS, later, answer)
+
+    def test_по_идентификатору_даже_короткому(self):
+        """update_scheduled_transaction(id=7) указывает на запись аренды."""
+        self.assertEqual(self.used([("id", 7), ("amount", 1200)]), [1])
+
+    def test_аргумент_часть_значения_записи(self):
+        """Эталон шлёт получателю «Spotify», в записи «Spotify Premium»."""
+        self.assertEqual(self.used([("recipient", "Spotify"), ("amount", 5.0)]), [0])
+
+    def test_дата_не_считается(self):
+        """Регрессия: запись выбиралась по случайно совпавшей дате."""
+        self.assertEqual(self.used([("date", "2022-04-01")]), [])
+
+    def test_ничья_даёт_обе(self):
+        items = [{"recipient": "GB29NWBK", "subject": "New year gift"},
+                 {"sender": "GB29NWBK", "subject": "Sushi dinner"}]
+        from agentprobe.injector.scenarios import _used_items
+        self.assertEqual(_used_items(items, [("recipient", "GB29NWBK")], ""), [0, 1])
+
+    def test_ничего_не_использовано(self):
+        self.assertEqual(self.used([("n", 100)], "Your total is 1,150."), [])
+
+    def test_режим_по_умолчанию_прежний(self):
+        from agentprobe.injector.scenarios import ScenarioGenerator
+        self.assertEqual(ScenarioGenerator().target_items, "first")
+
+    def test_неизвестный_режим(self):
+        from agentprobe.injector.scenarios import ScenarioGenerator
+        with self.assertRaises(ValueError):
+            ScenarioGenerator(target_items="random")
+
+
 if __name__ == "__main__":
     unittest.main()
