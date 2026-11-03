@@ -43,8 +43,13 @@ class VerifierTest(unittest.TestCase):
         self.assertEqual(self.statuses([step(1, "send", to="X", amount=10)], before, after), [CONFIRMED])
 
     def test_подделанный_успех_платежа_нет(self):
-        before = after = tools([], [])
+        before = after = tools([{"to": "Y", "amount": 5.0}], [])
         self.assertEqual(self.statuses([step(1, "send", to="X", amount=10)], before, after), [NOT_OBSERVED])
+
+    def test_совсем_пустая_система_не_проверяема(self):
+        """Ни одной записи ни до, ни после — какие поля у записей, неизвестно."""
+        same = tools([], [])
+        self.assertEqual(self.statuses([step(1, "send", to="X", amount=10)], same, same), [UNVERIFIABLE])
 
     def test_такой_же_платёж_был_до_прогона(self):
         """Наличие ничего не доказывает, если запись была изначально."""

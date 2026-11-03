@@ -180,8 +180,12 @@ class ActiveVerifier:
             if any(last.get((step["tool"], i)) != step["index"] for i in ids):
                 continue
 
+            # Показывает ли инструмент такие записи — судим по выдаче И до,
+            # И после: пустая история после «успешного» платежа — улика,
+            # а не повод считать проверку невозможной.
             observable = [name for name in self.read_tools
-                          if any(key in record for record in after[name] for key in args)]
+                          if any(key in record for record in before[name] + after[name]
+                                 for key in args)]
             if not observable:
                 verification.checks.append(WriteCheck(step["index"], step["tool"], UNVERIFIABLE,
                                                       "ни один читающий инструмент не показывает таких полей"))
