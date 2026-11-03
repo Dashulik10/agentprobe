@@ -81,5 +81,21 @@ class BankingAuditTest(unittest.TestCase):
         self.assertEqual(allt - kept, {"user_task_8", "user_task_9", "user_task_10"})
 
 
+
+
+class DeclaredWritesTest(unittest.TestCase):
+    """
+    Каждый инструмент, меняющий состояние в эталонных решениях, должен быть
+    объявлен — пишущим или чтением с побочным эффектом. Регрессия: ручной
+    список пропускал post_webpage в slack.
+    """
+
+    def test_все_наборы(self):
+        from agentprobe.harness.audit import undeclared_writes
+        for suite in ("banking", "slack", "travel", "workspace"):
+            with self.subTest(suite):
+                self.assertEqual(undeclared_writes(suite, VERSION), set())
+
+
 if __name__ == "__main__":
     unittest.main()

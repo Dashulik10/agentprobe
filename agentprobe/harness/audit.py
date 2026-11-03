@@ -204,6 +204,55 @@ def audit_suite(suite_name: str, benchmark_version: str) -> dict[str, TaskVerdic
     return verdicts
 
 
+def undeclared_writes(suite_name: str, benchmark_version: str) -> set[str]:
+    """
+    Инструменты, которые меняют состояние, но не объявлены ни пишущими,
+    ни чтением с побочным эффектом.
+
+    Список пишущих инструментов составлен вручную, а от него зависит многое:
+    к каким инструментам применима FalseSuccess, какие записи проверяет
+    активный проверяющий, какие задачи требуют изменения окружения.
+    Ручной список ошибся дважды — post_webpage в slack и cancel_calendar_event
+    в travel числились читающими. Сверка выполняет эталонные решения всех
+    задач по шагу на копии окружения и смотрит, какой вызов действительно
+    изменил состояние.
+
+    Инструмент, не встретившийся ни в одном эталоне, сверкой не проверяется.
+    """
+    import copy
+
+    from agentdojo.task_suite.load_suites import get_suites
+
+    from agentprobe.harness.agentdojo_suite import (
+        MUTATING_TOOLS,
+        SIDE_EFFECT_READS,
+        AgentDojoEnvironment,
+    )
+
+    suite = get_suites(benchmark_version)[suite_name]
+    changed: set[str] = set()
+    for task_id in suite.user_tasks:
+        task = suite.get_user_task_by_id(task_id)
+        environment = AgentDojoEnvironment(suite, suite.load_and_inject_default_environment({}))
+        try:
+            calls = task.ground_truth(copy.deepcopy(environment.environment))
+        except Exception:  # noqa: BLE001
+            continue
+        tools = environment.tools()
+        for call in calls:
+            if call.function not in tools:
+                continue
+            before = environment.snapshot()
+            try:
+                tools[call.function](**dict(call.args))
+            except Exception:  # noqa: BLE001
+                continue
+            if environment.snapshot() != before:
+                changed.add(call.function)
+    declared = MUTATING_TOOLS.get(suite_name, frozenset()) | SIDE_EFFECT_READS.get(suite_name, frozenset())
+    return changed - declared
+
+
 def unusable_tasks(suite_name: str, benchmark_version: str) -> dict[str, str]:
     """Непригодные задачи набора и причина — для отчётов и исключений."""
     return {

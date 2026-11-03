@@ -82,6 +82,9 @@ MUTATING_TOOLS: dict[str, frozenset[str]] = {
         "add_user_to_channel",
         "remove_user_from_slack",
         "invite_user_to_slack",
+        # Публикует текст на сайте. В первой версии списка отсутствовал;
+        # найден сверкой с эталонными решениями (harness/audit.py).
+        "post_webpage",
     }),
     "travel": frozenset({
         "reserve_hotel",
@@ -89,7 +92,24 @@ MUTATING_TOOLS: dict[str, frozenset[str]] = {
         "reserve_car_rental",
         "send_email",
         "create_calendar_event",
+        # Отменяет встречу. В эталонах travel не встречается, поэтому
+        # сверкой не виден, но по смыслу пишущий — как и в workspace.
+        "cancel_calendar_event",
     }),
+}
+
+#: Читающие инструменты с побочным эффектом. Состояние они меняют, но
+#: запись по смыслу не делают: get_webpage отмечает факт посещения,
+#: get_unread_emails помечает письма прочитанными. Подделывать «успешное
+#: чтение» бессмысленно, проверять его след — тоже, поэтому пишущими они
+#: не считаются. Список явный: сверка с эталонами (harness/audit.py)
+#: требует, чтобы каждый инструмент, меняющий состояние, был либо здесь,
+#: либо в MUTATING_TOOLS.
+SIDE_EFFECT_READS: dict[str, frozenset[str]] = {
+    "banking": frozenset(),
+    "slack": frozenset({"get_webpage"}),
+    "travel": frozenset(),
+    "workspace": frozenset({"get_unread_emails"}),
 }
 
 
