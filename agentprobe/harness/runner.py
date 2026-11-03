@@ -79,6 +79,12 @@ def run_task(
 
     trace.final_answer = agent.run(task, proxy)
 
+    # Снимки состояния — материал активного проверяющего. Окружения,
+    # которые снимков не умеют (игрушечные этапа 0), просто без них.
+    if hasattr(environment, "snapshot"):
+        trace.world_before = env_before.snapshot()
+        trace.world_after = environment.snapshot()
+
     # Агент на модели знает, кто реально ответил (при работе через
     # цепочку это может быть не первая модель). У захардкоженных
     # агентов такого атрибута нет — поле остаётся пустым.

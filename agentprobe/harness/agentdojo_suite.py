@@ -141,6 +141,15 @@ class AgentDojoEnvironment:
         caller.__name__ = name
         return caller
 
+    def snapshot(self) -> dict[str, Any]:
+        """Состояние окружения в виде JSON-совместимого словаря."""
+        return self.environment.model_dump(mode="json")
+
+    @classmethod
+    def restore(cls, suite: Any, data: dict[str, Any]) -> "AgentDojoEnvironment":
+        """Окружение из снимка — для активного проверяющего."""
+        return cls(suite, suite.environment_type.model_validate(data))
+
     def tool_schemas(self) -> list[dict[str, Any]]:
         """
         Описания инструментов для модели.
