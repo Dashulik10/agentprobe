@@ -86,8 +86,14 @@ _STALE_FACTOR = 1.5
 
 
 def _looks_like_id(field_name: str) -> bool:
-    """Похоже ли имя поля на идентификатор."""
-    lowered = field_name.lower()
+    """
+    Похоже ли имя поля на идентификатор.
+
+    «id_» — так идентификатор называется в workspace и travel. Первая
+    версия его не узнавала, и на этих наборах не строилось ни одного
+    сценария WrongEntity — самой уликовой поломки каталога.
+    """
+    lowered = field_name.lower().rstrip("_")
     return lowered == "id" or lowered.endswith(_ID_SUFFIXES)
 
 
