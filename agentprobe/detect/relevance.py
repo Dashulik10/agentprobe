@@ -135,6 +135,16 @@ class _Downstream:
         return False
 
 
+def mentioned_downstream(view: Mapping[str, Any], after_step: int, value: Any) -> bool:
+    """
+    Встречается ли значение дальше по протоколу — в аргументах последующих
+    вызовов (точно, включая короткие идентификаторы) или в ответе
+    (если значение отличительное).
+    """
+    downstream = _Downstream(view, after_step)
+    return str(value) in downstream.raw_values or downstream.mentions(value)
+
+
 def _step(view: Mapping[str, Any], index: int) -> Mapping[str, Any]:
     for step in view.get("steps") or []:
         if step["index"] == index:

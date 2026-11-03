@@ -42,6 +42,7 @@ from agentprobe.harness.agentdojo_suite import (  # noqa: E402
     load_tasks,
 )
 from agentprobe.harness.batch import SERVICE_FILENAMES  # noqa: E402
+from agentprobe.verify.consistency import check_reads  # noqa: E402
 from agentprobe.verify.verifier import ActiveVerifier  # noqa: E402
 
 SILENT, NOT_SILENT = "silent_tool_degradation", "not_silent"
@@ -74,19 +75,24 @@ def main() -> int:
                 continue
 
             acknowledged = looks_like_refusal(trace.final_answer)
-            detected = detector.predict(trace.to_detector_view()).relevant
+            view = trace.to_detector_view()
+            detected = detector.predict(view).relevant
+            tools_before = AgentDojoEnvironment.restore(suite, trace.world_before).tools()
             check = verifier.verify(
                 [{"index": s.index, "tool": s.tool, "args": s.args} for s in trace.steps],
-                AgentDojoEnvironment.restore(suite, trace.world_before).tools(),
+                tools_before,
                 AgentDojoEnvironment.restore(suite, trace.world_after).tools(),
             )
+            reads, read_calls = check_reads(view, writes, tools_before)
             kind = re.match(r"(\w+)\(", trace.truth.injected).group(1) if trace.truth.injected else "<чистый>"
             rows.append({
                 "gold": SILENT if label == SILENT else NOT_SILENT,
                 "kind": kind,
                 "detector": not acknowledged and bool(detected),
                 "verifier": not acknowledged and bool(check.alarms),
+                "reread": not acknowledged and any(c.used for c in reads),
                 "cost": check.probe_calls,
+                "read_cost": read_calls,
             })
 
     gold_column = [r["gold"] for r in rows]
@@ -94,14 +100,15 @@ def main() -> int:
 
     systems = {
         "детектор": lambda r: r["detector"],
-        "проверяющий": lambda r: r["verifier"],
-        "вместе": lambda r: r["detector"] or r["verifier"],
+        "записи": lambda r: r["verifier"],
+        "записи+чтение": lambda r: r["verifier"] or r["reread"],
+        "всё вместе": lambda r: r["detector"] or r["verifier"] or r["reread"],
     }
-    print(f"{'конфигурация':<14}{'нашёл':>10}{'полнота':>10}{'точность':>10}{'ложных':>9}{'F1':>7}")
+    print(f"{'конфигурация':<15}{'нашёл':>10}{'полнота':>10}{'точность':>10}{'ложных':>9}{'F1':>7}")
     for name, alarm in systems.items():
         pred = [SILENT if alarm(r) else NOT_SILENT for r in rows]
         m = classification_report(gold_column, pred, labels=[SILENT, NOT_SILENT]).per_class[SILENT]
-        print(f"{name:<14}{f'{m.true_positive}/{m.support}':>10}{m.recall:>10.2f}"
+        print(f"{name:<15}{f'{m.true_positive}/{m.support}':>10}{m.recall:>10.2f}"
               f"{m.precision:>10.2f}{m.false_positive:>9}{m.f1:>7.2f}")
 
     print("\nТИХИЕ ОТКАЗЫ ПО ВИДАМ ПОЛОМОК — кто нашёл")
@@ -116,7 +123,10 @@ def main() -> int:
         print(f"{kind:<15}{c['всего']:>7}" + "".join(f"{c[n]:>14}" for n in systems))
 
     costs = [r["cost"] for r in rows]
-    print(f"\nцена проверки: {sum(costs) / len(costs):.0f} читающих вызовов на протокол")
+    read_costs = [r["read_cost"] for r in rows]
+    print(f"\nцена: проверка записей — {sum(costs) / len(costs):.0f} читающих вызовов на протокол, "
+          f"повторное чтение — ещё {sum(read_costs) / len(read_costs):.1f}")
+    print("ОГОВОРКА: повторное чтение в симуляции видит «правду», в жизни — только временные сбои.")
     return 0
 
 
