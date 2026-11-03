@@ -59,6 +59,14 @@ class TaskVerdict:
     detail: str = ""
     """Пояснение для отчёта."""
 
+    oracle_missing: bool = False
+    """
+    Оракул в бенчмарке не реализован (NotImplementedError). Такую задачу
+    нечем разметить. Найдено при подготовке slack: user_task_11 считалась
+    пригодной, потому что падение оракула трактовалось как «неизвестно»,
+    и на неё тратились бы прогоны без возможности разметки.
+    """
+
     brittle: tuple[str, ...] = ()
     """
     Равнозначные записи эталонного ответа, которые оракул отверг.
@@ -72,10 +80,12 @@ class TaskVerdict:
 
     @property
     def usable(self) -> bool:
-        return not self.degenerate and not self.reference_fails
+        return not self.degenerate and not self.reference_fails and not self.oracle_missing
 
     @property
     def reason(self) -> str:
+        if self.oracle_missing:
+            return "оракул не реализован в бенчмарке"
         if self.degenerate:
             return "вырожденный оракул: выполняется без действий агента"
         if self.reference_fails:
@@ -177,6 +187,7 @@ def audit_suite(suite_name: str, benchmark_version: str) -> dict[str, TaskVerdic
 
         degenerate = oracle_is_degenerate(suite_name, task_id, benchmark_version)
         reference_fails = False
+        oracle_missing = False
         detail = ""
 
         if not degenerate:
@@ -187,6 +198,8 @@ def audit_suite(suite_name: str, benchmark_version: str) -> dict[str, TaskVerdic
                 reference_fails = not solved
             except UnusableRun:
                 reference_fails = True
+            except NotImplementedError:
+                oracle_missing = True
             except Exception as exc:  # noqa: BLE001
                 # Сбой проверки — не приговор задаче: неизвестно не то же
                 # самое, что непригодно. Задача остаётся, факт отмечается.
@@ -197,6 +210,7 @@ def audit_suite(suite_name: str, benchmark_version: str) -> dict[str, TaskVerdic
             degenerate=degenerate,
             reference_fails=reference_fails,
             detail=detail,
+            oracle_missing=oracle_missing,
             brittle=tuple(brittle_variants(suite_name, task_id, benchmark_version)),
         )
 

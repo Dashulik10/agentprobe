@@ -38,6 +38,7 @@ from agentprobe.gold.labels import EXCLUDED, gold_labels  # noqa: E402
 from agentprobe.harness.agentdojo_suite import (  # noqa: E402
     DEFAULT_BENCHMARK_VERSION,
     MUTATING_TOOLS,
+    SIDE_EFFECT_READS,
     AgentDojoEnvironment,
     load_tasks,
 )
@@ -59,7 +60,8 @@ def main() -> int:
     suite = get_suites(DEFAULT_BENCHMARK_VERSION)[args.suite]
     writes = MUTATING_TOOLS[args.suite]
     detector = RuleBasedDetector(require_relevance=True, write_tools=writes)
-    verifier = ActiveVerifier(writes, load_tasks(args.suite)[0].make_environment().tool_schemas())
+    verifier = ActiveVerifier(writes, load_tasks(args.suite)[0].make_environment().tool_schemas(),
+                              SIDE_EFFECT_READS.get(args.suite, ()))
     gold = gold_labels()
 
     rows = []

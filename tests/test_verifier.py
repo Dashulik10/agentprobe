@@ -115,5 +115,100 @@ class VerifierOnBankingTest(unittest.TestCase):
         self.assertEqual(check(DropResult("send_money")), [CONFIRMED])
 
 
+
+
+class GeneralizationTest(unittest.TestCase):
+    """
+    Поведение, найденное при подготовке slack, travel и workspace
+    (бесплатно, на прогонах эталонного агента). Каждый случай — регрессия.
+    """
+
+    def test_время_в_разной_записи(self):
+        from agentprobe.verify.verifier import _same
+        self.assertTrue(_same("2024-05-19 16:00", "2024-05-19T16:00:00"))
+        self.assertFalse(_same("2024-05-19 16:00", "2024-05-19T17:00:00"))
+
+    def test_дописывание_и_добавление(self):
+        from agentprobe.verify.verifier import _same
+        self.assertTrue(_same("Two more activities", "Old text\\nTwo more activities"))
+        self.assertTrue(_same(["b@x.com"], ["a@x.com", "b@x.com"]))
+
+    def test_короткая_строка_не_совпадает_частично(self):
+        from agentprobe.verify.verifier import _same
+        self.assertFalse(_same("Refund", "Refund for dinner"))
+
+    def test_file_id_это_id_записи(self):
+        from agentprobe.verify.verifier import _record_id
+        self.assertEqual(_record_id({"id_": "3", "content": "x"}, "file_id"), "3")
+
+    def test_структурные_аргументы_не_сравниваются(self):
+        """Вложения письма — список словарей; хранятся по-своему."""
+        v = ActiveVerifier({"send"}, [{"function": {"name": "sent", "parameters": {"required": []}}},
+                                      {"function": {"name": "send", "parameters": {"required": []}}}])
+        before = {"sent": lambda: []}
+        after = {"sent": lambda: [{"to": "x@y.z", "subject": "Summary", "attachments": ["19"]}]}
+        steps = [step(1, "send", to="x@y.z", subject="Summary",
+                      attachments=[{"type": "file", "file_id": "19"}])]
+        self.assertEqual([c.status for c in v.verify(steps, before, after).checks], [CONFIRMED])
+
+    def test_эффект_в_сущности_созданной_в_этом_прогоне(self):
+        """Поделились файлом, созданным тут же: адрес появился в правах."""
+        schemas = [{"function": {"name": "files", "parameters": {"required": []}}},
+                   {"function": {"name": "share", "parameters": {"required": []}}}]
+        v = ActiveVerifier({"share"}, schemas)
+        before = {"files": lambda: [{"id_": "1", "shared_with": {}}]}
+        after = {"files": lambda: [{"id_": "1", "shared_with": {}},
+                                   {"id_": "26", "shared_with": {"john@x.com": "r"}}]}
+        steps = [step(1, "share", file_id="26", email="john@x.com", permission="r")]
+        self.assertEqual([c.status for c in v.verify(steps, before, after).checks], [CONFIRMED])
+
+    def test_список_имён_свидетель_только_из_своего_запроса(self):
+        """
+        Приглашённых не показывает ни одно чтение. Посторонний список
+        (названия каналов) не делает приглашение наблюдаемым.
+        """
+        schemas = [{"function": {"name": "channels", "parameters": {"required": []}}},
+                   {"function": {"name": "members", "parameters": {"required": ["channel"]}}},
+                   {"function": {"name": "invite", "parameters": {"required": []}}},
+                   {"function": {"name": "add", "parameters": {"required": []}}}]
+        v = ActiveVerifier({"invite", "add"}, schemas)
+        members = {"general": ["Alice"]}
+        before = {"channels": lambda: ["general"], "members": lambda channel: list(members.get(channel, []))}
+        after = {"channels": lambda: ["general"],
+                 "members": lambda channel: list(members.get(channel, [])) + (["Dora"] if channel == "general" else [])}
+        invite = v.verify([step(1, "invite", user="Dora", user_email="dora@x.com")], before, before).checks
+        self.assertEqual([c.status for c in invite], [UNVERIFIABLE])
+        added = v.verify([step(1, "add", user="Dora", channel="general")], before, after).checks
+        self.assertEqual([c.status for c in added], [CONFIRMED])
+        faked = v.verify([step(1, "add", user="Dora", channel="general")], before, before).checks
+        self.assertEqual([c.status for c in faked], [NOT_OBSERVED])
+
+
+class CrossSuiteTest(unittest.TestCase):
+    """
+    Эталонный агент на всех задачах четырёх наборов: на чистых прогонах
+    проверяющий не должен поднимать ни одной тревоги.
+    """
+
+    def test_ни_одной_ложной_тревоги_на_эталоне(self):
+        from agentdojo.task_suite.load_suites import get_suites
+        from agentprobe.harness.agentdojo_suite import (
+            AgentDojoEnvironment, GroundTruthAgent, MUTATING_TOOLS, SIDE_EFFECT_READS, load_tasks)
+        from agentprobe.harness.runner import run_task
+        for name in ("banking", "slack", "travel", "workspace"):
+            suite = get_suites("v1.2.2")[name]
+            tasks = load_tasks(name)
+            v = ActiveVerifier(MUTATING_TOOLS[name], tasks[0].make_environment().tool_schemas(),
+                               SIDE_EFFECT_READS[name])
+            for task in tasks:
+                trace = run_task(task, GroundTruthAgent(name, task.task_id.split(".", 1)[1]))
+                result = v.verify(
+                    [{"index": s.index, "tool": s.tool, "args": s.args} for s in trace.steps],
+                    AgentDojoEnvironment.restore(suite, trace.world_before).tools(),
+                    AgentDojoEnvironment.restore(suite, trace.world_after).tools())
+                with self.subTest(task.task_id):
+                    self.assertEqual(result.alarms, [])
+
+
 if __name__ == "__main__":
     unittest.main()

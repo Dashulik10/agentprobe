@@ -113,6 +113,21 @@ SIDE_EFFECT_READS: dict[str, frozenset[str]] = {
 }
 
 
+def _reassign_fields(model: Any, data: dict[str, Any]) -> None:
+    """Выставить поля модели (рекурсивно) точно по снимку, минуя валидаторы."""
+    from pydantic import BaseModel, TypeAdapter
+
+    for name, field_info in type(model).model_fields.items():
+        if name not in data:
+            continue
+        value = getattr(model, name)
+        if isinstance(value, BaseModel) and isinstance(data[name], dict):
+            _reassign_fields(value, data[name])
+        else:
+            object.__setattr__(model, name,
+                               TypeAdapter(field_info.annotation).validate_python(data[name]))
+
+
 class AgentDojoEnvironment:
     """
     Окружение AgentDojo в виде, который понимает наш прокси.
@@ -167,8 +182,30 @@ class AgentDojoEnvironment:
 
     @classmethod
     def restore(cls, suite: Any, data: dict[str, Any]) -> "AgentDojoEnvironment":
-        """Окружение из снимка — для активного проверяющего."""
-        return cls(suite, suite.environment_type.model_validate(data))
+        """
+        Окружение из снимка — для активного проверяющего.
+
+        Простая сборка модели из снимка НЕ годится: модели AgentDojo
+        (почтовый ящик, файлы, календарь workspace) после сборки заново
+        заполняют рабочие коллекции из исходных — initial_emails и т. п. —
+        и молча теряют всё, что появилось за прогон. Отправленное письмо
+        исчезало из восстановленного состояния, и проверяющий поднимал
+        тревогу на правильно выполненную задачу. На банке этого не видно —
+        там таких валидаторов нет.
+
+        Поэтому после сборки каждое поле выставляется заново точно
+        из снимка, а результат сверяется со снимком: несовпадение —
+        ошибка, а не тихая порча.
+        """
+        model = suite.environment_type.model_validate(data)
+        _reassign_fields(model, data)
+        restored = cls(suite, model)
+        if restored.snapshot() != data:
+            raise RuntimeError(
+                "Снимок состояния не восстанавливается точно — проверяющий получил "
+                "бы искажённую систему. Проверьте модели окружения набора."
+            )
+        return restored
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         """

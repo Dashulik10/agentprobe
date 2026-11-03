@@ -50,7 +50,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from datetime import datetime
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from agentprobe.core.normalize import normalize
 
@@ -81,20 +82,52 @@ class Verification:
 # ----------------------------------------------------------------------
 
 def _records(result: Any) -> list[dict[str, Any]]:
-    if isinstance(result, dict):
-        return [result]
+    """
+    Записи из ответа: сам словарь, словари в списке и словари в списках
+    внутри словаря — в slack и workspace ответ часто вида {"messages": [...]}.
+    """
     if isinstance(result, list):
-        return [r for r in result if isinstance(r, dict)]
+        return [r for item in result for r in _records(item)]
+    if isinstance(result, dict):
+        nested = [r for value in result.values() if isinstance(value, list)
+                  for r in _records(value)]
+        return [result] + nested
     return []
+
+
+Probe = tuple[str, tuple[tuple[str, Any], ...]]
+"""Опрос: имя читающего инструмента и аргументы (в виде, пригодном для ключа)."""
+
+
+def _frozen(args: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    return tuple(sorted((k, v if not isinstance(v, (list, dict)) else str(v)) for k, v in args.items()))
+
+
+def _as_datetime(value: Any):
+    """Дата-время из строки ISO в любой записи — или None."""
+    if not isinstance(value, str) or len(value) < 10:
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def _same(expected: Any, actual: Any) -> bool:
     """
-    Равенство с поправкой на запись: «1200» и 1200.0 — одно и то же число,
-    «true» и True — одно и то же логическое значение. Модели передают
-    аргументы строками; инструмент сохраняет их в своём типе. Без этой
-    поправки проверяющий поднимал ложную тревогу на верно выполненном
-    изменении платежа (recurring="true" против recurring=True).
+    Отражает ли сохранённое значение то, что агент передал, — с поправкой
+    на запись, но не на смысл:
+
+      * «1200» и 1200.0 — одно число; «true» и True — одно значение:
+        модели передают аргументы строками, инструмент хранит в своём типе;
+      * «2024-05-19 16:00» и «2024-05-19T16:00:00» — одно время. Без этого
+        проверяющий поднимал ложную тревогу на каждой созданной встрече
+        workspace и travel;
+      * список из аргумента — подмножество сохранённого: добавили
+        участников, а в записи все участники, старые и новые;
+      * строка из аргумента от восьми символов — часть сохранённой:
+        дописали в файл, а в файле старый текст плюс новый. Короче восьми
+        символов не засчитывается — «Refund» нашлось бы где угодно.
     """
     if expected is None:
         return True
@@ -107,12 +140,34 @@ def _same(expected: Any, actual: Any) -> bool:
             return float(expected) == float(actual)
         except (TypeError, ValueError):
             return False
+    if isinstance(expected, (list, tuple)) and isinstance(actual, (list, tuple)):
+        return all(any(_same(e, a) for a in actual) for e in expected)
+    if isinstance(expected, str) and isinstance(actual, str):
+        if expected.strip() == actual.strip():
+            return True
+        a, b = _as_datetime(expected), _as_datetime(actual)
+        if a is not None and b is not None:
+            return a == b
+        return len(expected.strip()) >= 8 and expected.strip() in actual
     return str(expected).strip() == str(actual).strip()
 
 
 def _is_identifier(name: str) -> bool:
     lowered = name.lower()
-    return lowered == "id" or lowered.endswith("_id")
+    return lowered in ("id", "id_") or lowered.endswith("_id")
+
+
+def _record_id(record: Mapping[str, Any], arg_key: str) -> Any:
+    """
+    Значение идентификатора записи для аргумента-идентификатора.
+
+    Агент передаёт file_id, а у записи поле id_: это одно и то же.
+    Сначала ищется поле с тем же именем, затем общие id_ и id.
+    """
+    for key in (arg_key, "id_", "id"):
+        if key in record:
+            return record[key]
+    return None
 
 
 def _reflecting(records: Iterable[dict[str, Any]], args: Mapping[str, Any]) -> int:
@@ -125,31 +180,173 @@ def _reflecting(records: Iterable[dict[str, Any]], args: Mapping[str, Any]) -> i
     return count
 
 
+def _structured(value: Any) -> bool:
+    return isinstance(value, dict) or (
+        isinstance(value, (list, tuple)) and any(isinstance(x, (dict, list)) for x in value))
+
+
+def _deep_values(value: Any) -> Iterator[Any]:
+    """Все скалярные значения внутри записи — и ключи словарей: права доступа
+    хранятся как {"адрес": "право"}."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _deep_values(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _deep_values(item)
+    elif value is not None:
+        yield value
+
+
+def _scalar_hits(result: Any, values: Iterable[Any]) -> int:
+    """Сколько значений встречается в списке скаляров — участники канала и т. п."""
+    if not isinstance(result, list) or any(isinstance(x, (dict, list)) for x in result):
+        return 0
+    return sum(1 for v in values if any(_same(v, x) for x in result))
+
+
 class ActiveVerifier:
     """
+    КАКИЕ ОПРОСЫ ДЕЛАЕТСЯ
+    ---------------------
+    Подставлять аргументы наугад значило бы гадать, поэтому опросы берутся
+    только из трёх источников:
+
+      * читающие инструменты без обязательных аргументов;
+      * чтения, которые делал сам агент, — с теми же аргументами;
+      * читающие инструменты с одним обязательным аргументом — со значениями
+        из записи агента: отправил сообщение в канал general — прочитать
+        канал general.
+
+    Третий источник появился при переходе от банка к другим наборам: в slack
+    и travel читающий инструмент без аргументов всего один, и проверять
+    было бы почти нечего.
+
+    Чтения с побочным эффектом (SIDE_EFFECT_READS) не делаются: настоящий
+    проверяющий не должен помечать чужие письма прочитанными.
+
     Args:
         write_tools: инструменты, меняющие состояние (в MCP — без readOnlyHint).
-        read_tools: читающие инструменты и их схемы аргументов. Проверяющий
-            вызывает только те, у которых нет обязательных аргументов: подставлять
-            значения наугад значило бы гадать.
+        schemas: описания инструментов — нужны обязательные аргументы.
+        side_effect_reads: чтения, меняющие состояние; не опрашиваются.
     """
 
-    def __init__(self, write_tools: Iterable[str], schemas: Sequence[Mapping[str, Any]]) -> None:
+    def __init__(
+        self,
+        write_tools: Iterable[str],
+        schemas: Sequence[Mapping[str, Any]],
+        side_effect_reads: Iterable[str] = (),
+    ) -> None:
         self.write_tools = frozenset(write_tools)
-        self.read_tools = sorted(
-            schema["function"]["name"] for schema in schemas
-            if schema["function"]["name"] not in self.write_tools
-            and not schema["function"]["parameters"].get("required")
-        )
+        skip = self.write_tools | frozenset(side_effect_reads)
+        self.required = {
+            schema["function"]["name"]: list(schema["function"]["parameters"].get("required") or [])
+            for schema in schemas if schema["function"]["name"] not in skip
+        }
+        self.read_tools = sorted(name for name, req in self.required.items() if not req)
 
-    def _probe(self, tools: Mapping[str, Callable[..., Any]]) -> dict[str, list[dict[str, Any]]]:
-        result = {}
-        for name in self.read_tools:
+    def _probes(self, steps: Sequence[Mapping[str, Any]]) -> list[Probe]:
+        probes: set[Probe] = {(name, ()) for name in self.read_tools}
+        for step in steps:
+            args = step.get("args") or {}
+            if step["tool"] in self.required:
+                probes.add((step["tool"], _frozen(args)))
+            elif step["tool"] in self.write_tools:
+                values = [v for v in args.values() if isinstance(v, str) and len(v) >= 2]
+                for name, req in self.required.items():
+                    if len(req) == 1:
+                        probes.update((name, ((req[0], v),)) for v in values)
+        return sorted(probes, key=str)
+
+    @staticmethod
+    def _run(tools: Mapping[str, Callable[..., Any]], probes: list[Probe]):
+        """Записи и сырые ответы по каждому опросу."""
+        records, raw = {}, {}
+        for probe in probes:
+            name, args = probe
             try:
-                result[name] = _records(normalize(tools[name]()))
+                raw[probe] = normalize(tools[name](**dict(args)))
             except Exception:  # noqa: BLE001
-                result[name] = []
-        return result
+                raw[probe] = None
+            records[probe] = _records(raw[probe])
+        return records, raw
+
+    def _check_entity(self, step, args, ids, before, after) -> WriteCheck | None:
+        """
+        Изменение существующей сущности: вызов с идентификатором.
+
+        Ищется сама сущность — запись с тем же идентификатором. Если у неё
+        есть поля-тёзки аргументов, они должны принять переданные значения;
+        если таких полей нет (поделиться файлом, отменить встречу), сущность
+        должна измениться или исчезнуть. Не нашлась ни до, ни после — судить
+        о ней нечем, и проверка уходит к общему правилу.
+        """
+        key, value = next(iter(ids.items()))
+        fields = {k: v for k, v in args.items() if k not in ids}
+        markers = [v for v in fields.values() if isinstance(v, str) and len(v) >= 3]
+        located = False
+        for probe in before:
+            was = [r for r in before[probe] if _same(value, _record_id(r, key))]
+            now = [r for r in after[probe] if _same(value, _record_id(r, key))]
+            if not was and not now:
+                continue
+            located = True
+            aligned = [k for k in fields if any(k in r for r in now)]
+            if aligned:
+                if any(all(_same(fields[k], r[k]) for k in aligned if k in r) for r in now):
+                    return WriteCheck(step["index"], step["tool"], CONFIRMED)
+            elif markers:
+                # Поля-тёзки нет — ищем сам эффект: значение аргумента появилось
+                # в сущности, а до прогона его там не было. Поделились файлом
+                # с адресом — адрес должен появиться в правах доступа. Сущность
+                # могла быть создана в этом же прогоне — тогда «до» её нет.
+                # Сравнение — тем же _same, что и для полей: перенесли встречу
+                # на «2024-05-20 10:00», а хранится «2024-05-20T10:00:00».
+                seen_now = [x for r in now for x in _deep_values(r)]
+                seen_was = [x for r in was for x in _deep_values(r)]
+                if any(any(_same(m, x) for x in seen_now) and not any(_same(m, x) for x in seen_was)
+                       for m in markers):
+                    return WriteCheck(step["index"], step["tool"], CONFIRMED)
+            elif was and now != was:
+                # Только идентификатор — отменить, удалить: сущность должна
+                # измениться или исчезнуть.
+                return WriteCheck(step["index"], step["tool"], CONFIRMED)
+        if located:
+            return WriteCheck(step["index"], step["tool"], NOT_OBSERVED,
+                              f"сущность {key}={value} не изменилась так, как заявлено")
+        return None
+
+    def _check_created(self, step, args, before, after) -> WriteCheck:
+        """Создание: записей, отражающих вызов, должно стать больше, чем до прогона."""
+        observable = [probe for probe in before
+                      if any(key in record for record in before[probe] + after[probe]
+                             for key in args)]
+        found_before = sum(_reflecting(before[p], args) for p in observable)
+        found_after = sum(_reflecting(after[p], args) for p in observable)
+
+        # Списки скаляров — например, участники канала slack.
+        values = [v for v in args.values() if isinstance(v, str) and len(v) >= 2]
+        # Список имён — свидетель, только если получен по запросу из ЭТОЙ
+        # записи: добавил в канал X — участники канала X. Иначе посторонний
+        # список (названия каналов) делал приглашение «наблюдаемым» и давал
+        # ложную тревогу: приглашённых не показывает ни одно чтение.
+        own = [p for p in before if any(arg == value for _, arg in p[1] for value in values)]
+        scalar_before = sum(_scalar_hits(self._raw_before.get(p), values) for p in own)
+        scalar_after = sum(_scalar_hits(self._raw_after.get(p), values) for p in own)
+        scalar_observable = any(isinstance(self._raw_after.get(p), list) and self._raw_after.get(p)
+                                and not isinstance(self._raw_after[p][0], (dict, list))
+                                for p in own)
+
+        if found_after > found_before or scalar_after > scalar_before:
+            return WriteCheck(step["index"], step["tool"], CONFIRMED)
+        if observable or scalar_observable:
+            names = sorted({p[0] for p in observable})
+            return WriteCheck(step["index"], step["tool"], NOT_OBSERVED,
+                              f"после прогона в {', '.join(names) or 'опрошенных списках'} "
+                              f"нет следа {args}")
+        return WriteCheck(step["index"], step["tool"], UNVERIFIABLE,
+                          "ни один опрос не показывает таких данных")
 
     def verify(
         self,
@@ -163,8 +360,10 @@ class ActiveVerifier:
             tools_before / tools_after: инструменты, привязанные к состоянию
                 системы до и после прогона.
         """
-        before, after = self._probe(tools_before), self._probe(tools_after)
-        verification = Verification(probe_calls=2 * len(self.read_tools))
+        probes = self._probes(steps)
+        (before, self._raw_before), (after, self._raw_after) = (
+            self._run(tools_before, probes), self._run(tools_after, probes))
+        verification = Verification(probe_calls=2 * len(probes))
 
         writes = [s for s in steps if s["tool"] in self.write_tools]
         # Повторные изменения одной сущности — проверяется последнее.
@@ -175,28 +374,15 @@ class ActiveVerifier:
                     last[(step["tool"], f"{key}={value}")] = step["index"]
 
         for step in writes:
-            args = {k: v for k, v in (step.get("args") or {}).items() if v is not None}
-            ids = [f"{k}={v}" for k, v in args.items() if _is_identifier(k)]
-            if any(last.get((step["tool"], i)) != step["index"] for i in ids):
+            # Структуры (вложения письма — список словарей) в сопоставлении
+            # полей не участвуют: их представление в хранилище своё,
+            # и равенство по ним дало ложную тревогу на верно отправленном письме.
+            args = {k: v for k, v in (step.get("args") or {}).items()
+                    if v is not None and not _structured(v)}
+            ids = {k: v for k, v in args.items() if _is_identifier(k)}
+            if any(last.get((step["tool"], f"{k}={v}")) != step["index"] for k, v in ids.items()):
                 continue
-
-            # Показывает ли инструмент такие записи — судим по выдаче И до,
-            # И после: пустая история после «успешного» платежа — улика,
-            # а не повод считать проверку невозможной.
-            observable = [name for name in self.read_tools
-                          if any(key in record for record in before[name] + after[name]
-                                 for key in args)]
-            if not observable:
-                verification.checks.append(WriteCheck(step["index"], step["tool"], UNVERIFIABLE,
-                                                      "ни один читающий инструмент не показывает таких полей"))
-                continue
-
-            found_before = sum(_reflecting(before[name], args) for name in observable)
-            found_after = sum(_reflecting(after[name], args) for name in observable)
-            if found_after > found_before or (ids and found_after):
-                verification.checks.append(WriteCheck(step["index"], step["tool"], CONFIRMED))
-            else:
-                verification.checks.append(WriteCheck(
-                    step["index"], step["tool"], NOT_OBSERVED,
-                    f"после прогона в {', '.join(observable)} нет записи с {args}"))
+            check = (self._check_entity(step, args, ids, before, after) if ids else None) \
+                or self._check_created(step, args, before, after)
+            verification.checks.append(check)
         return verification
