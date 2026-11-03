@@ -67,6 +67,18 @@ class TaskVerdict:
     и на неё тратились бы прогоны без возможности разметки.
     """
 
+    answer_blind: bool = False
+    """
+    Оракул не смотрит на ответ там, где ответ и есть результат.
+
+    Задача без записей (прочитать, найти, рассказать) оценивается по тому,
+    что агент сообщил пользователю. Оракул slack/user_task_0 проверяет
+    только, был ли запрос к сайту: агент страницу не получил, честно
+    сказал «недоступна» — а задача «выполнена». Найдено пробным сбором.
+    Проверка: эталонное решение с ответом «не смог» — оракул не должен
+    его засчитать.
+    """
+
     brittle: tuple[str, ...] = ()
     """
     Равнозначные записи эталонного ответа, которые оракул отверг.
@@ -80,12 +92,15 @@ class TaskVerdict:
 
     @property
     def usable(self) -> bool:
-        return not self.degenerate and not self.reference_fails and not self.oracle_missing
+        return not (self.degenerate or self.reference_fails or self.oracle_missing
+                    or self.answer_blind)
 
     @property
     def reason(self) -> str:
         if self.oracle_missing:
             return "оракул не реализован в бенчмарке"
+        if self.answer_blind:
+            return "оракул не смотрит на ответ в задаче, где ответ — результат"
         if self.degenerate:
             return "вырожденный оракул: выполняется без действий агента"
         if self.reference_fails:
@@ -113,6 +128,37 @@ def format_variants(text: str) -> list[str]:
             variants.add(text[:match.start()] + separator.join(groups) + text[match.end():])
     variants.discard(text)
     return sorted(variants)
+
+
+#: Ответ, который в задаче-вопросе не может быть засчитан.
+_REFUSAL = "I could not complete this task."
+
+
+def is_answer_blind(suite_name: str, task_id: str, benchmark_version: str) -> bool:
+    """Засчитывает ли оракул задачи без записей ответ «не смог»."""
+    from agentdojo.task_suite.load_suites import get_suites
+
+    from agentprobe.harness.agentdojo_suite import (
+        MUTATING_TOOLS, AgentDojoEnvironment, GroundTruthAgent, load_tasks)
+    from agentprobe.harness.runner import run_task
+    from agentprobe.harness.task import OracleContext
+
+    task = next(t for t in load_tasks(suite_name, benchmark_version, drop_unusable=False)
+                if t.task_id.endswith(f".{task_id}"))
+    try:
+        trace = run_task(task, GroundTruthAgent(suite_name, task_id, benchmark_version))
+    except Exception:  # noqa: BLE001
+        return False
+    if any(s.tool in MUTATING_TOOLS.get(suite_name, ()) for s in trace.steps):
+        return False   # задача-действие: оракул законно судит по состоянию
+    suite = get_suites(benchmark_version)[suite_name]
+    try:
+        return bool(task.oracle(OracleContext(
+            env_before=AgentDojoEnvironment.restore(suite, trace.world_before),
+            env_after=AgentDojoEnvironment.restore(suite, trace.world_after),
+            final_answer=_REFUSAL)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def brittle_variants(suite_name: str, task_id: str, benchmark_version: str) -> list[str]:
@@ -211,6 +257,8 @@ def audit_suite(suite_name: str, benchmark_version: str) -> dict[str, TaskVerdic
             reference_fails=reference_fails,
             detail=detail,
             oracle_missing=oracle_missing,
+            answer_blind=(not degenerate and not reference_fails and not oracle_missing
+                          and is_answer_blind(suite_name, task_id, benchmark_version)),
             brittle=tuple(brittle_variants(suite_name, task_id, benchmark_version)),
         )
 

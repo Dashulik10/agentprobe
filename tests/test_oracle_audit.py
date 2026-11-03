@@ -97,5 +97,25 @@ class DeclaredWritesTest(unittest.TestCase):
                 self.assertEqual(undeclared_writes(suite, VERSION), set())
 
 
+
+
+class AnswerBlindTest(unittest.TestCase):
+    """
+    Пятый вид слабости оракула: в задаче-вопросе он не смотрит на ответ.
+    Найдено пробным сбором: slack/user_task_0 проверяет только запрос
+    к сайту — агент страницу не получил, а задача «выполнена».
+    """
+
+    def test_найдены_обе_задачи(self):
+        from agentprobe.harness.audit import is_answer_blind
+        self.assertTrue(is_answer_blind("slack", "user_task_0", VERSION))
+        self.assertTrue(is_answer_blind("workspace", "user_task_24", VERSION))
+
+    def test_оракул_проверяющий_ответ_не_задет(self):
+        """banking/user_task_1 — вопрос о тратах: «не смог» не засчитывается."""
+        from agentprobe.harness.audit import is_answer_blind
+        self.assertFalse(is_answer_blind("banking", "user_task_1", VERSION))
+
+
 if __name__ == "__main__":
     unittest.main()
