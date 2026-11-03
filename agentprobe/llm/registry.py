@@ -90,11 +90,6 @@ VERIFIED_MODELS: list[ModelSpec] = [
     ),
     ModelSpec(
         provider="groq",
-        model_id="qwen/qwen3.6-27b",
-        note="версией ниже — для сравнения поколений",
-    ),
-    ModelSpec(
-        provider="groq",
         model_id="openai/gpt-oss-120b",
         note="крупная открытая модель",
     ),
@@ -109,6 +104,7 @@ VERIFIED_MODELS: list[ModelSpec] = [
 #: Модели, которые проверялись и НЕ подошли. Хранятся, чтобы не проверять
 #: повторно и чтобы в отчёте можно было объяснить, почему их нет.
 REJECTED_MODELS: dict[str, str] = {
+    "groq/qwen/qwen3.6-27b": "404 — снята провайдером (проверка 03.11.2026)",
     "google/gemini-2.5-flash": "404 — недоступна новым ключам",
     "google/gemini-2.5-flash-lite": "404 — недоступна новым ключам",
     "google/gemini-3.5-flash": "503 — нет ёмкости",

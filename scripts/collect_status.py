@@ -21,7 +21,9 @@ sys.path.insert(0, str(ROOT))
 from agentprobe.harness.batch import SERVICE_FILENAMES, load_exclusions  # noqa: E402
 
 SUITES = ("slack", "workspace", "travel")
-BLOCKS = {"gpt": "gpt-oss-120b", "glm": "glm-4.7-flash"}
+BLOCKS = {"gpt": "gpt-oss-120b", "glm": "glm-4.7-flash", "oss20b": "gpt-oss-20b",
+          "qwen38": "qwen3.8-27b", "gemini36": "gemini-3.6-flash",
+          "geminilite": "gemini-3.5-flash-lite"}
 
 
 def ago(timestamp: float) -> str:
