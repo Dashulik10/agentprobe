@@ -13,6 +13,14 @@ cd "$(dirname "$0")/.."
 LOGS=data/logs
 mkdir -p "$LOGS"
 
+# Защита от двойного запуска: второй экземпляр гонял бы те же прогоны
+# параллельно и тратил квоту дважды.
+exec 9>"$LOGS/collect.lock"
+if ! flock -n 9; then
+    echo "сбор уже запущен"
+    exit 0
+fi
+
 run_block() {
     local tag=$1 model=$2
     for suite in slack workspace travel; do

@@ -1,29 +1,31 @@
-# Сбор корпуса в фоне
+# Сбор корпуса в фоне — вручную
 
-Сбор идёт службой `agentprobe-collect`: обе модели параллельно, наборы
-по очереди (slack → workspace → travel). Закрыла ноутбук — сбор замер,
-открыла — продолжился сам. Выключился ноутбук — сбор запустится при
-следующем входе в систему. Собранное не теряется никогда: готовые
-протоколы пропускаются.
+Обе модели параллельно, наборы по очереди (slack → workspace → travel).
+Собранное не теряется никогда: протоколы пишутся целиком или никак,
+и следующий запуск продолжит с того же места.
 
-## Установить (один раз)
+Сон ноутбука сбор не блокирует: закрыла крышку — сбор замер,
+открыла — продолжился сам. Запускать заново нужно только после
+выключения или перезагрузки.
+
+## Запустить
 
 ```bash
-mkdir -p ~/.config/systemd/user && cp ~/Documents/diploma/agentprobe/scripts/agentprobe-collect.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now agentprobe-collect
+cd ~/Documents/diploma/agentprobe && nohup scripts/run_collection.sh > /dev/null 2>&1 &
+```
+
+Повторный запуск безопасен: если сбор уже идёт, скрипт ответит «сбор уже запущен».
+
+## Остановить
+
+```bash
+~/Documents/diploma/agentprobe/scripts/collect_stop.sh
 ```
 
 ## Что там
 
 ```bash
 cd ~/Documents/diploma/agentprobe && .venv/bin/python scripts/collect_status.py
-```
-
-## Остановить / запустить / убрать
-
-```bash
-systemctl --user stop agentprobe-collect
-systemctl --user start agentprobe-collect
-systemctl --user disable --now agentprobe-collect
 ```
 
 Подробный журнал — `data/logs/collect-gpt.log`, `data/logs/collect-glm.log`.
