@@ -17,6 +17,7 @@ from agentprobe.core.trace import GroundTruth, Trace
 
 def make(**truth) -> Trace:
     t = Trace(task_id="t", prompt="p", agent_name="a", model="m")
+    t.final_answer = "Готово."
     t.truth = GroundTruth(**truth)
     return t
 
