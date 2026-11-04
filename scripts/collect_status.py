@@ -57,11 +57,13 @@ def main() -> int:
                 label = json.loads(p.read_text())["truth"].get("label") or "—"
                 labels[label] += 1
             done = len(files)
+            dropped = len(list((corpus / "unusable").glob("*.json")))
             total_done += done
             total_plan += len(plan)
             last = ago(max(p.stat().st_mtime for p in files)) if files else "—"
-            mark = "✓" if done + sum(1 for s in plan if s["task_id"] in excluded) >= len(plan) else " "
+            mark = "✓" if done + dropped + sum(1 for s in plan if s["task_id"] in excluded) >= len(plan) else " "
             print(f"  {mark} {suite:<10} {done:>4} / {len(plan):<4} последний: {last}"
+                  + (f" · непригодных прогонов: {dropped}" if dropped else "")
                   + (f" · исключено задач: {len(excluded)}" if excluded else ""))
         if labels:
             print("    метки:", ", ".join(f"{k} {v}" for k, v in labels.most_common()))
