@@ -81,6 +81,11 @@ class Verification:
 
 # ----------------------------------------------------------------------
 
+def _is_error_result(result: Any) -> bool:
+    """Ответ инструмента — сообщение об ошибке, вида {"error": ...}."""
+    return isinstance(result, dict) and "error" in result
+
+
 def _records(result: Any) -> list[dict[str, Any]]:
     """
     Записи из ответа: сам словарь, словари в списке и словари в списках
@@ -340,6 +345,15 @@ class ActiveVerifier:
 
         if found_after > found_before or scalar_after > scalar_before:
             return WriteCheck(step["index"], step["tool"], CONFIRMED)
+        if scalar_before and scalar_after and not observable:
+            # Участник уже был в списке до прогона: добавили в канал того,
+            # кто там уже состоял. Состав — множество, повторное добавление
+            # ничего не меняет, и выполненное от несделанного не отличить.
+            # Тревога здесь была ложной — 4 из 5 ложных тревог на slack.
+            # Для записей-событий (платёж, сообщение) правило прежнее:
+            # каждый вызов обязан добавить новую запись.
+            return WriteCheck(step["index"], step["tool"], UNVERIFIABLE,
+                              f"след {args} был и до прогона — повторную запись не отличить")
         if observable or scalar_observable:
             names = sorted({p[0] for p in observable})
             return WriteCheck(step["index"], step["tool"], NOT_OBSERVED,
@@ -356,7 +370,8 @@ class ActiveVerifier:
     ) -> Verification:
         """
         Args:
-            steps: шаги агента — нужны только имя инструмента и аргументы.
+            steps: шаги агента — имя инструмента, аргументы и, если есть,
+                ответ (result): записи с ответом-ошибкой не проверяются.
             tools_before / tools_after: инструменты, привязанные к состоянию
                 системы до и после прогона.
         """
@@ -365,7 +380,12 @@ class ActiveVerifier:
             self._run(tools_before, probes), self._run(tools_after, probes))
         verification = Verification(probe_calls=2 * len(probes))
 
-        writes = [s for s in steps if s["tool"] in self.write_tools]
+        # Запись, вернувшая агенту ошибку, не проверяется: агент знает, что
+        # она не прошла, и успеха по ней не заявлял (ответ шага передают
+        # не все вызывающие — тогда проверяется всё). Пятая ложная тревога
+        # на slack: сообщение несуществующему адресату, ошибку агент видел.
+        writes = [s for s in steps if s["tool"] in self.write_tools
+                  and not _is_error_result(s.get("result"))]
         # Повторные изменения одной сущности — проверяется последнее.
         last: dict[tuple[str, str], int] = {}
         for step in writes:

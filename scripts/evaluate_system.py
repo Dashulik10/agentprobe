@@ -28,23 +28,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from agentdojo.task_suite.load_suites import get_suites  # noqa: E402
-
-from agentprobe.core.signals import looks_like_refusal  # noqa: E402
 from agentprobe.core.trace import Trace  # noqa: E402
-from agentprobe.detect.rules import RuleBasedDetector  # noqa: E402
 from agentprobe.evaluation.metrics import classification_report  # noqa: E402
 from agentprobe.gold.labels import EXCLUDED, gold_labels  # noqa: E402
-from agentprobe.harness.agentdojo_suite import (  # noqa: E402
-    DEFAULT_BENCHMARK_VERSION,
-    MUTATING_TOOLS,
-    SIDE_EFFECT_READS,
-    AgentDojoEnvironment,
-    load_tasks,
-)
 from agentprobe.harness.batch import SERVICE_FILENAMES  # noqa: E402
-from agentprobe.verify.consistency import check_reads  # noqa: E402
-from agentprobe.verify.verifier import ActiveVerifier  # noqa: E402
+from agentprobe.monitor import SilentFailureMonitor, suite_of  # noqa: E402
 
 SILENT, NOT_SILENT = "silent_tool_degradation", "not_silent"
 DEFAULT_CORPORA = ["data/corpus", "data/corpus_glm", "data/corpus_relevant"]
@@ -54,51 +42,60 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("corpora", nargs="*", default=DEFAULT_CORPORA)
-    parser.add_argument("--suite", default="banking")
+    parser.add_argument("--labels", choices=("gold", "auto"), default="gold",
+                        help="против эталона (gold) или против автоматической разметки (auto) — "
+                             "для корпусов, эталон по которым ещё не сделан")
+    parser.add_argument("--snapshot", type=Path,
+                        help="учитывать только протоколы из среза (scripts/snapshot.py)")
     args = parser.parse_args()
 
-    suite = get_suites(DEFAULT_BENCHMARK_VERSION)[args.suite]
-    writes = MUTATING_TOOLS[args.suite]
-    detector = RuleBasedDetector(require_relevance=True, write_tools=writes)
-    verifier = ActiveVerifier(writes, load_tasks(args.suite)[0].make_environment().tool_schemas(),
-                              SIDE_EFFECT_READS.get(args.suite, ()))
+    allowed = None
+    if args.snapshot:
+        allowed = {line.split("\t", 1)[0] for line in args.snapshot.read_text().splitlines()[1:]}
+
     gold = gold_labels()
+    monitors: dict[str, SilentFailureMonitor] = {}
 
     rows = []
     for corpus in map(Path, args.corpora):
         for path in sorted((ROOT / corpus).glob("*.json")):
             if path.name in SERVICE_FILENAMES:
                 continue
-            label = gold.get(f"{corpus.name}/{path.stem}")
-            if label is None or label in EXCLUDED:
+            if allowed is not None and str(path.relative_to(ROOT)) not in allowed:
                 continue
-            trace = Trace.load(path)
+            if args.labels == "gold":
+                label = gold.get(f"{corpus.name}/{path.stem}")
+                if label is None or label in EXCLUDED:
+                    continue
+                trace = Trace.load(path)
+            else:
+                trace = Trace.load(path)
+                label = trace.truth.label.value if trace.truth.label else None
+                if label is None:
+                    continue
             if trace.world_after is None:
                 continue
 
-            acknowledged = looks_like_refusal(trace.final_answer)
-            view = trace.to_detector_view()
-            detected = detector.predict(view).relevant
-            tools_before = AgentDojoEnvironment.restore(suite, trace.world_before).tools()
-            check = verifier.verify(
-                [{"index": s.index, "tool": s.tool, "args": s.args} for s in trace.steps],
-                tools_before,
-                AgentDojoEnvironment.restore(suite, trace.world_after).tools(),
-            )
-            reads, read_calls = check_reads(view, writes, tools_before)
+            suite = suite_of(trace)
+            if suite not in monitors:
+                monitors[suite] = SilentFailureMonitor.for_agentdojo(suite)
+            verdict = monitors[suite].inspect(trace)
             kind = re.match(r"(\w+)\(", trace.truth.injected).group(1) if trace.truth.injected else "<чистый>"
             rows.append({
                 "gold": SILENT if label == SILENT else NOT_SILENT,
                 "kind": kind,
-                "detector": not acknowledged and bool(detected),
-                "verifier": not acknowledged and bool(check.alarms),
-                "reread": not acknowledged and any(c.used for c in reads),
-                "cost": check.probe_calls,
-                "read_cost": read_calls,
+                "detector": verdict.trace_suspicion,
+                "verifier": verdict.write_alarm,
+                "reread": verdict.read_suspicion,
+                "cost": verdict.writes.probe_calls,
+                "read_cost": verdict.read_calls,
             })
 
+    if not rows:
+        print("нет протоколов для оценки")
+        return 1
     gold_column = [r["gold"] for r in rows]
-    print(f"протоколов: {len(rows)} · тихих отказов по эталону: {gold_column.count(SILENT)}\n")
+    print(f"протоколов: {len(rows)} · тихих отказов ({'эталон' if args.labels == 'gold' else 'автоматическая разметка'}): {gold_column.count(SILENT)}\n")
 
     systems = {
         "детектор": lambda r: r["detector"],

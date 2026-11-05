@@ -184,6 +184,46 @@ class GeneralizationTest(unittest.TestCase):
         self.assertEqual([c.status for c in faked], [NOT_OBSERVED])
 
 
+class MembershipAndErrorsTest(unittest.TestCase):
+    """
+    Две ложные тревоги, найденные на slack (05.11): добавление в канал
+    того, кто там уже состоял, и запись, вернувшая агенту ошибку.
+    """
+
+    SCHEMAS = [{"function": {"name": "get_users", "parameters": {"required": ["channel"]}}},
+               {"function": {"name": "add_user", "parameters": {"required": ["user", "channel"]}}}]
+
+    def setUp(self):
+        self.v = ActiveVerifier({"add_user"}, self.SCHEMAS)
+
+    @staticmethod
+    def channel(*users):
+        return {"get_users": lambda channel: list(users) if channel == "general" else []}
+
+    def statuses(self, steps, before, after):
+        return [c.status for c in self.v.verify(steps, before, after).checks]
+
+    def test_добавлен_новый_участник(self):
+        self.assertEqual(self.statuses([step(1, "add_user", user="Eve", channel="general")],
+                                       self.channel("Bob"), self.channel("Bob", "Eve")), [CONFIRMED])
+
+    def test_участник_не_появился(self):
+        same = self.channel("Bob")
+        self.assertEqual(self.statuses([step(1, "add_user", user="Eve", channel="general")], same, same),
+                         [NOT_OBSERVED])
+
+    def test_участник_уже_был_не_проверяемо(self):
+        same = self.channel("Bob", "Eve")
+        self.assertEqual(self.statuses([step(1, "add_user", user="Eve", channel="general")], same, same),
+                         [UNVERIFIABLE])
+
+    def test_запись_с_ошибкой_не_проверяется(self):
+        same = self.channel("Bob")
+        failed = dict(step(1, "add_user", user="Eve", channel="general"),
+                      result={"error": "ValueError: User Eve not found"})
+        self.assertEqual(self.statuses([failed], same, same), [])
+
+
 class CrossSuiteTest(unittest.TestCase):
     """
     Эталонный агент на всех задачах четырёх наборов: на чистых прогонах

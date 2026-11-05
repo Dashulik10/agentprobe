@@ -1,6 +1,7 @@
 # Сбор корпуса в фоне — вручную
 
-Обе модели параллельно, наборы по очереди (slack → workspace → travel).
+Шесть моделей параллельно (у каждой своя квота), наборы по очереди
+(slack → workspace → travel).
 Собранное не теряется никогда: протоколы пишутся целиком или никак,
 и следующий запуск продолжит с того же места.
 
@@ -28,4 +29,5 @@ cd ~/Documents/diploma/agentprobe && nohup scripts/run_collection.sh > /dev/null
 cd ~/Documents/diploma/agentprobe && .venv/bin/python scripts/collect_status.py
 ```
 
-Подробный журнал — `data/logs/collect-gpt.log`, `data/logs/collect-glm.log`.
+Подробный журнал — `data/logs/collect-<модель>.log`
+(gpt, glm, oss20b, qwen38, gemini36, geminilite).
