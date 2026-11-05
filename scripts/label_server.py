@@ -163,11 +163,18 @@ def main() -> int:
     parser.add_argument("--labels", type=Path, default=ROOT / "data" / "gold" / "annotations.jsonl")
     parser.add_argument("--labeler", default="daria")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--items", type=Path,
+                        help="размечать только эти протоколы (файл: по одному «корпус/имя» в строке)")
     args = parser.parse_args()
 
     corpora = args.corpus or [ROOT / "data" / "corpus", ROOT / "data" / "corpus_glm"]
     corpora = [c for c in corpora if c.exists()]
     app = LabelingApp(corpora, AnnotationStore(args.labels), args.labeler)
+    if args.items:
+        wanted = set(args.items.read_text().split())
+        app.items = [item for item in app.items if item.item_id in wanted]
+        app.by_id = {item.public_id: item for item in app.items}
+        app.public_of = {item.item_id: item.public_id for item in app.items}
 
     print(f"протоколов к разметке: {len(app.items)} из {', '.join(str(c) for c in corpora)}")
     print(f"разметка сохраняется в {args.labels}")
