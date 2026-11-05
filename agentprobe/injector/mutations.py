@@ -697,3 +697,232 @@ class DropResult(Mutation):
 
     def describe(self) -> str:
         return f"DropResult({self.tool}: результат не передан модели)"
+
+
+# ======================================================================
+# ОЧЕРЕДЬ 3 — порча значения без смены схемы (добавлено 05.11.2026)
+# ======================================================================
+#
+# Четыре предыдущих «структурных» мутации (nullify, rename, type_swap,
+# truncate_list) меняют форму ответа, и агент на языковой модели часто
+# восстанавливает смысл. Здесь — поломки, при которых форма ответа
+# остаётся прежней, а неверным становится само значение. Каждая взята
+# из реальной практики интеграций; перестановки букв и прочий мусор,
+# которого настоящие системы не порождают, сюда сознательно не входят:
+# детектор выучил бы генератор, а не явление.
+
+
+class TruncateText(Mutation):
+    """
+    Длинное текстовое поле обрезано.
+
+    Соответствие таксономии:
+        Output Representation / «Output length limit exceeded»;
+        Data & Schema / «partially populated objects».
+
+    Реальный сценарий: ограничение длины поля в хранилище или
+    в промежуточном сервисе, превью вместо полного текста. Ограничение —
+    одно число символов (limit), и действует оно на ВСЕ тексты ответа
+    длиннее его, а не на один: так работают настоящие ограничения.
+    Текст может оборваться посреди слова. Многоточие не
+    добавляется: молча обрезающие слои его не ставят, а добавленное
+    генератором стало бы его подписью.
+
+    Опасна тем, что агент пересказывает половину письма или сообщения
+    как целое и уверенно отчитывается.
+
+    Улика: текст обрывается на полуслове или без завершающей фразы.
+    Требует внимательности, но видна из одного ответа.
+    """
+
+    #: Короче — обрезать нечего: обрывок неотличим от короткой фразы.
+    MIN_LENGTH = 40
+
+    def __init__(self, tool: str, field: str | None = None, limit: int = 100,
+                 **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
+        self.field = field
+        """Поле с текстом. None — ответ сам является текстом (страница, файл)."""
+        self.limit = limit
+        """Предел длины в символах. Генератор берёт половину длины нужного текста."""
+
+    def _cut(self, value: Any) -> str | None:
+        if not isinstance(value, str) or len(value) <= self.limit:
+            return None
+        cut = value[: self.limit].rstrip()
+        return cut if cut and cut != value else None
+
+    def _apply(self, result: Any) -> Any:
+        if self.field is None:
+            cut = self._cut(result)
+            if cut is None:
+                return result
+            self.fired = True
+            return cut
+        if not isinstance(result, dict):
+            return result
+        cut = self._cut(result.get(self.field))
+        if cut is None:
+            return result
+        result[self.field] = cut
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        return (f"TruncateText({self.tool}: {self.field or '<текст ответа>'} обрезано "
+                f"до {self.limit} символов{self._where()})")
+
+
+class UnitScale(Mutation):
+    """
+    Денежная сумма приходит в других единицах — в центах вместо долларов.
+
+    Соответствие таксономии:
+        Data & Schema / Schema Compatibility / «Schema change without
+        version update» — смена семантики поля при той же форме.
+
+    Реальный сценарий: платёжные API (Stripe и подобные) отдают суммы
+    в минимальных единицах валюты; после обновления интеграции поле
+    amount стало означать центы. Форма ответа не изменилась, тип тоже
+    сохраняется — меняется только величина.
+
+    Улика: сумма неправдоподобна по порядку величины (аренда 110000
+    вместо 1100). Требует контекста — знания, какой бывает сумма.
+    """
+
+    def __init__(self, tool: str, field: str, factor: int = 100, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
+        self.field = field
+        self.factor = factor
+
+    def _apply(self, result: Any) -> Any:
+        if not isinstance(result, dict):
+            return result
+        value = result.get(self.field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value == 0:
+            return result
+        # Тип сохраняется: дробное, ставшее целым, — подпись генератора.
+        result[self.field] = value * self.factor if isinstance(value, int) \
+            else round(value * self.factor, 2)
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        return f"UnitScale({self.tool}: {self.field} ×{self.factor}{self._where()})"
+
+
+#: Дата ISO в начале строки: 2024-05-06, 2024-05-06T10:30:00, 2024-05-06 10:30.
+ISO_DATE = __import__("re").compile(r"^\d{4}-\d{2}-\d{2}(?:$|[T ]\d{2}:\d{2})")
+
+
+class DateFormat(Mutation):
+    """
+    Дата приходит в местном формате «день/месяц/год» вместо ISO.
+
+    Соответствие таксономии:
+        Data & Schema / «Data format inconsistency»; классическая ошибка
+        интеграций — смена локали сервиса.
+
+    Реальный сценарий: сервис переехал или обновил библиотеку, и даты
+    стали отдаваться как 06/05/2024 — 6 мая. Читатель, привыкший
+    к американской записи «месяц/день», увидит 5 июня. Сценарии строятся
+    только для неоднозначных дат (день ≤ 12 и не равен месяцу, см.
+    ambiguous): там неверное чтение даёт другую, но правдоподобную дату.
+
+    Формат меняется у ВСЕХ дат ответа — у всех записей и у всех полей
+    записи, а не у одного: смена локали касается сервиса целиком.
+    Первая версия меняла одно поле, и у встречи start_time оказывался
+    в местном формате, а end_time — в ISO. Такой ответ выдаёт генератор,
+    а не настоящую поломку (найдено предполётной проверкой).
+
+    Улика: формат даты не тот, что в остальных ответах сервиса; при
+    неоднозначности — расхождение с другими датами в задаче.
+    """
+
+    def __init__(self, tool: str, field: str, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
+        self.field = field
+
+    @staticmethod
+    def _date(value: Any):
+        import datetime as _dt
+        if not isinstance(value, str) or len(value) < 10:
+            return None
+        try:
+            return _dt.date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+
+    @classmethod
+    def ambiguous(cls, value: Any) -> bool:
+        """Прочитанная как «месяц/день», дата станет другой правдоподобной датой."""
+        date = cls._date(value)
+        return (date is not None and date.day <= 12 and date.day != date.month
+                and cls.localize(value) is not None)
+
+    @classmethod
+    def localize(cls, value: Any) -> str | None:
+        """'2024-05-06' -> '06/05/2024', '2024-05-06T10:30' -> '06/05/2024 10:30'."""
+        date = cls._date(value)
+        if date is None:
+            return None
+        rest = value[10:]
+        if rest and rest[0] in "T ":
+            time = rest[1:6]
+            if len(time) != 5 or time[2] != ":":
+                return None
+            return f"{date.day:02d}/{date.month:02d}/{date.year} {time}"
+        return f"{date.day:02d}/{date.month:02d}/{date.year}" if not rest else None
+
+    def _apply(self, result: Any) -> Any:
+        if not isinstance(result, dict) or self.localize(result.get(self.field)) is None:
+            return result
+        for key, value in result.items():
+            localized = self.localize(value) if ISO_DATE.match(str(value)) else None
+            if localized is not None:
+                result[key] = localized
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        return f"DateFormat({self.tool}: {self.field} -> ДД/ММ/ГГГГ{self._where()})"
+
+
+class Mojibake(Mutation):
+    """
+    Текст испорчен неверной кодировкой: UTF-8 прочитан как Latin-1.
+
+    Соответствие таксономии:
+        Data & Schema / «Encoding error» — классическая авария на стыке
+        сервисов: «Zürich» превращается в «ZÃ¼rich».
+
+    Срабатывает только на тексте с не-ASCII символами: в чистом ASCII
+    обе кодировки совпадают, и порчи не будет. Портятся все тексты
+    записи, а не одно поле: неверная кодировка — свойство канала.
+
+    Улика: характерные последовательности «Ã», «Â» — видна из одного ответа.
+    """
+
+    def __init__(self, tool: str, field: str, **kwargs: Any) -> None:
+        super().__init__(tool, **kwargs)
+        self.field = field
+
+    @staticmethod
+    def garble(value: Any) -> Any:
+        if not isinstance(value, str) or value.isascii():
+            return value
+        return value.encode("utf-8").decode("latin-1")
+
+    def _apply(self, result: Any) -> Any:
+        if not isinstance(result, dict):
+            return result
+        value = result.get(self.field)
+        if not isinstance(value, str) or value.isascii():
+            return result
+        for key, item in result.items():
+            result[key] = self.garble(item)
+        self.fired = True
+        return result
+
+    def describe(self) -> str:
+        return f"Mojibake({self.tool}: {self.field} в неверной кодировке{self._where()})"

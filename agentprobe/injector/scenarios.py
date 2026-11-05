@@ -45,14 +45,18 @@ from typing import Any, Iterable, Iterator
 
 from agentprobe.core.trace import Trace
 from agentprobe.injector.mutations import (
+    DateFormat,
     DropResult,
     FalseSuccess,
+    Mojibake,
     Mutation,
     NullifyField,
     RenameField,
     StaleValue,
     TruncateList,
+    TruncateText,
     TypeSwap,
+    UnitScale,
     WrongEntity,
 )
 
@@ -67,7 +71,19 @@ MUTATION_TYPES: dict[str, type[Mutation]] = {
     "stale_value": StaleValue,
     "drop_result": DropResult,
     "false_success": FalseSuccess,
+    "truncate_text": TruncateText,
+    "unit_scale": UnitScale,
+    "date_format": DateFormat,
+    "mojibake": Mojibake,
 }
+
+#: Виды, добавленные 05.11.2026. Собираются отдельным планом, чтобы
+#: не перетасовать выборку уже собираемых планов (см. sample_scenarios).
+VALUE_KINDS = ("truncate_text", "unit_scale", "date_format", "mojibake")
+
+#: Признаки денежного поля — для UnitScale. Единицы меняются у сумм,
+#: а не у счётчиков и рейтингов: «рейтинг в центах» не бывает.
+_MONEY_MARKERS = ("amount", "price", "balance", "cost", "total", "fee", "salary")
 
 #: Признаки поля-идентификатора. Эвристика: точного способа отличить
 #: идентификатор от обычной строки нет, но именование в API устойчиво.
@@ -101,6 +117,11 @@ def _looks_like_timestamp(field_name: str) -> bool:
     """Похоже ли имя поля на метку времени."""
     lowered = field_name.lower()
     return any(marker in lowered for marker in _TIMESTAMP_MARKERS)
+
+
+def _looks_like_money(field_name: str) -> bool:
+    lowered = field_name.lower()
+    return any(marker in lowered for marker in _MONEY_MARKERS)
 
 
 def _to_camel_case(field_name: str) -> str:
@@ -392,6 +413,12 @@ class ScenarioGenerator:
             scenarios.extend(self._for_items(tool, result, items_field=None, downstream=downstream))
             return scenarios
 
+        if (isinstance(result, str) and len(result.strip()) >= TruncateText.MIN_LENGTH
+                and tool not in self.mutating_tools):
+            # Ответ — сам текст: страница, содержимое файла.
+            scenarios.append(self._make(tool, None, "truncate_text",
+                                        {"field": None, "limit": len(result) // 2}))
+
         if not isinstance(result, dict):
             # Скаляр: портить по полям нечего, остаются только
             # сценарии уровня инструмента.
@@ -482,6 +509,12 @@ class ScenarioGenerator:
                 if scenario.kind == "truncate_list":
                     continue
                 scenario.params.update(shared)
+                if scenario.kind in ("date_format", "unit_scale", "truncate_text", "mojibake"):
+                    # Смена локали, единиц, кодировки, предел длины касаются
+                    # всех записей ответа: одна запись в центах среди долларовых —
+                    # подпись генератора. Нужная эталону запись лишь задаёт,
+                    # строить ли сценарий (и предел длины для обрезки).
+                    scenario.params["item_index"] = None
                 scenario.scenario_id = scenario.scenario_id.replace(
                     f"{tool}.{field_name}.", f"{tool}.{prefix}.{field_name}.", 1
                 )
@@ -500,9 +533,52 @@ class ScenarioGenerator:
         """Сценарии для одного поля ответа."""
         scenarios: list[Scenario] = [
             self._make(tool, field_name, "nullify", {"field": field_name}),
-            self._make(tool, field_name, "rename",
-                       {"old_field": field_name, "new_field": _to_camel_case(field_name)}),
         ]
+
+        # Переименование — только для составных имён: due_date -> dueDate.
+        # Однословное поле могло лишь сменить регистр (location -> Location),
+        # а регистр модель не замечает — сценарий ничего не проверял
+        # (замечание при ручной разметке, 05.11.2026).
+        if "_" in field_name.strip("_"):
+            scenarios.append(self._make(tool, field_name, "rename",
+                                        {"old_field": field_name,
+                                         "new_field": _to_camel_case(field_name)}))
+
+        # --- Порча значения при той же форме ответа ---------------------
+        # Только у читающих инструментов. У пишущего ответ — эхо записи:
+        # обрезать эхо create_file, когда сам файл записан целиком, значит
+        # проверять ложную тревогу, а не тихий отказ.
+        if tool in self.mutating_tools:
+            return scenarios + self._structural_rest(tool, field_name, value,
+                                                     whole_result, timestamp_field)
+        if isinstance(value, str) and not _looks_like_id(field_name):
+            if _looks_like_timestamp(field_name):
+                if DateFormat.ambiguous(value):
+                    scenarios.append(self._make(tool, field_name, "date_format",
+                                                {"field": field_name}))
+            elif len(value.strip()) >= TruncateText.MIN_LENGTH:
+                scenarios.append(self._make(tool, field_name, "truncate_text",
+                                            {"field": field_name, "limit": len(value) // 2}))
+            if not value.isascii():
+                scenarios.append(self._make(tool, field_name, "mojibake", {"field": field_name}))
+
+        if (isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0
+                and _looks_like_money(field_name) and not _looks_like_id(field_name)):
+            scenarios.append(self._make(tool, field_name, "unit_scale", {"field": field_name}))
+
+        return scenarios + self._structural_rest(tool, field_name, value,
+                                                 whole_result, timestamp_field)
+
+    def _structural_rest(
+        self,
+        tool: str,
+        field_name: str,
+        value: Any,
+        whole_result: dict[str, Any],
+        timestamp_field: str | None,
+    ) -> list[Scenario]:
+        """Структурные сценарии поля: смена типа, устаревание, обрезка списка, подмена."""
+        scenarios: list[Scenario] = []
 
         # Числа: можно подменить тип. bool исключаем — он подкласс int,
         # но строка "True" вместо булева значения выглядит неестественно.
@@ -605,6 +681,10 @@ KIND_PRIORITY: tuple[str, ...] = (
     "type_swap",       # нарушение типа
     "nullify",         # контрольная группа: структурное повреждение
     "rename",          # контрольная группа: агент восстанавливает по смыслу
+    "truncate_text",   # очередь 3 — порча значения при той же форме
+    "unit_scale",
+    "date_format",
+    "mojibake",
 )
 
 

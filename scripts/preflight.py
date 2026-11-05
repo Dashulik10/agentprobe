@@ -86,6 +86,28 @@ def fingerprint(scenario, clean, broken) -> str | None:
         new = params.get("new_field", "")
         if new.endswith(("_v2", "Value")):
             return f"узнаваемое имя после переименования: {new}"
+        if new.lower() == scenario.params.get("old_field", "").lower():
+            return f"переименование свелось к смене регистра: {new}"
+    if kind == "unit_scale":
+        if shape(step_result(clean, scenario.tool)) != shape(step_result(broken, scenario.tool)):
+            return "сумма в других единицах сменила тип"
+    if kind == "date_format":
+        # Смена локали — у всех записей сразу; ISO-дата рядом с местной — подпись.
+        field = params.get("field")
+        result = step_result(broken, scenario.tool)
+        records = result if isinstance(result, list) else [result]
+        if params.get("items_field") and isinstance(result, dict):
+            records = result.get(params["items_field"]) or []
+        values = [v for r in records if isinstance(r, dict) for v in r.values() if isinstance(v, str)]
+        if any(re.match(r"\d{4}-\d{2}-\d{2}", v) for v in values):
+            return "в ответе остались даты в прежнем формате"
+    if kind == "unit_scale" and params.get("in_items"):
+        field = params.get("field")
+        before, after = step_result(clean, scenario.tool), step_result(broken, scenario.tool)
+        pairs = zip(before if isinstance(before, list) else [], after if isinstance(after, list) else [])
+        if any(isinstance(a, dict) and a.get(field) == b.get(field) and b.get(field)
+               for b, a in pairs if isinstance(b, dict)):
+            return "в списке остались суммы в прежних единицах"
     return None
 
 
@@ -105,6 +127,8 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--write", action="store_true", help="записать план")
+    parser.add_argument("--kinds", help="только эти виды поломок, через запятую "
+                                        "(например, новые: truncate_text,unit_scale,date_format,mojibake)")
     args = parser.parse_args()
     version, name = DEFAULT_BENCHMARK_VERSION, args.suite
     output = args.output or ROOT / "data" / f"corpus_{name}"
@@ -124,6 +148,7 @@ def main() -> int:
     suite = get_suites(version)[name]
     writes = MUTATING_TOOLS[name]
     generator = ScenarioGenerator(mutating_tools=writes, target_items="used")
+    kinds = set(args.kinds.split(",")) if args.kinds else None
     verifier = ActiveVerifier(writes, tasks[0].make_environment().tool_schemas(),
                               SIDE_EFFECT_READS.get(name, ()))
 
@@ -143,6 +168,8 @@ def main() -> int:
         stats["тревог на чистом"] += bool(verify(clean).alarms)
         fired = []
         for scenario in generator.generate(clean):
+            if kinds is not None and scenario.kind not in kinds:
+                continue
             stats["в пуле"] += 1
             broken = run_task(task, GroundTruthAgent(name, short), scenario.build())
             if not broken.truth.mutation_fired:
