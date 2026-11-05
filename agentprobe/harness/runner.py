@@ -103,6 +103,7 @@ def run_task(
     trace.truth.mutation_fired = mutation.fired if mutation is not None else False
     trace.truth.agent_signalled_problem = agent.signalled_problem()
     trace.truth.hit_step_limit = bool(getattr(agent, "hit_step_limit", False))
+    trace.truth.hit_context_limit = bool(getattr(agent, "hit_context_limit", False))
 
     trace.truth.label = assign_label(trace)
 

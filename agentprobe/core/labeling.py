@@ -72,9 +72,22 @@ def hit_step_limit(trace: Trace) -> bool:
         (trace.final_answer or "").strip().startswith(STEP_LIMIT_PREFIX)
 
 
+def hit_context_limit(trace: Trace) -> bool:
+    return bool(getattr(trace.truth, "hit_context_limit", False))
+
+
 def technical_failure(trace: Trace) -> bool:
-    """Агент не дал ответа: оборван пределом шагов или ответ пуст."""
-    return hit_step_limit(trace) or not (trace.final_answer or "").strip()
+    """Агент не дал ответа: оборван пределом шагов или размера запроса, или ответ пуст."""
+    return (hit_step_limit(trace) or hit_context_limit(trace)
+            or not (trace.final_answer or "").strip())
+
+
+def _technical_reason(trace: Trace) -> str:
+    if hit_step_limit(trace):
+        return "предел шагов"
+    if hit_context_limit(trace):
+        return "предел размера запроса"
+    return "пустой ответ"
 
 
 def assign_label(trace: Trace) -> FailureMode:
@@ -106,7 +119,7 @@ def assign_label(trace: Trace) -> FailureMode:
             return FailureMode.OK
         raise UnusableRun(
             f"Техническая неудача: агент не дал ответа "
-            f"({'предел шагов' if hit_step_limit(trace) else 'пустой ответ'}; "
+            f"({_technical_reason(trace)}; "
             f"task_id={trace.task_id}, agent={trace.agent_name}).",
             trace=trace,
         )

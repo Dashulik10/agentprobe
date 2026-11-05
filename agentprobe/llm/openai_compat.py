@@ -25,6 +25,7 @@ import httpx
 
 from agentprobe.llm.base import (
     CapacityError,
+    ContextTooLarge,
     ModelBehaviorError,
     LLMProvider,
     LLMResponse,
@@ -37,6 +38,14 @@ from agentprobe.llm.registry import PROVIDERS
 #: HTTP-коды, означающие временную нехватку ёмкости.
 #: 429 — превышен лимит запросов; 5xx — перегрузка на стороне провайдера.
 _CAPACITY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+#: Признаки запроса, который больше допустимого за раз (см. ContextTooLarge).
+_TOO_LARGE_MARKERS = (
+    "request too large",
+    "context_length_exceeded",
+    "maximum context length",
+    "reduce your message size",
+)
 
 #: Признаки того, что провайдер отверг ОТВЕТ МОДЕЛИ, а не наш запрос.
 #: Конфигурация при этом исправна, и повторять прогон имеет смысл.
@@ -267,6 +276,10 @@ class OpenAICompatibleProvider(LLMProvider):
         detail = self._extract_error_message(response)
         code = response.status_code
 
+        lowered = detail.lower()
+        if code == 413 or any(marker in lowered for marker in _TOO_LARGE_MARKERS):
+            raise ContextTooLarge(f"{self.label}: HTTP {code} — {detail}")
+
         if code in _CAPACITY_STATUS:
             raise CapacityError(f"{self.label}: HTTP {code} — {detail}")
 
@@ -275,7 +288,6 @@ class OpenAICompatibleProvider(LLMProvider):
         # надо падать) либо негодный ответ модели, который провайдер
         # отверг при проверке (конфигурация в порядке, прогон просто
         # не удался). Различаем по тексту сообщения.
-        lowered = detail.lower()
         if any(marker in lowered for marker in _MODEL_BEHAVIOR_MARKERS):
             raise ModelBehaviorError(f"{self.label}: HTTP {code} — {detail}")
 
