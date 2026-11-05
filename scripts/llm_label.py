@@ -13,6 +13,11 @@ data/gold/llm_annotations.jsonl, — чтобы её можно было сра�
     llm_label.py stage --item ID --n 2
     llm_label.py stage --item ID --n 3 --solved no
     llm_label.py save --item ID --answers '{"warned": "no", ...}' --note "..."
+
+Разметка среза корпуса по наборам и порциями для нескольких разметчиков:
+
+    llm_label.py --snapshot docs/snapshot-2026-11-05.tsv --suites slack,workspace progress
+    llm_label.py --snapshot ... --suites ... shard --index 0 --of 8   # ещё не размеченные
 """
 
 from __future__ import annotations
@@ -28,6 +33,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from label_server import LabelingApp  # noqa: E402
 
+from agentprobe.gold.items import ordered  # noqa: E402
+
 from agentprobe.gold.store import AnnotationStore  # noqa: E402
 
 LABELS = ROOT / "data" / "gold" / "llm_annotations.jsonl"
@@ -41,8 +48,13 @@ def out(data) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--snapshot", type=Path, help="размечать только протоколы среза")
+    parser.add_argument("--suites", help="наборы через запятую, вместе с --snapshot")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("progress")
+    p_shard = sub.add_parser("shard")
+    p_shard.add_argument("--index", type=int, required=True)
+    p_shard.add_argument("--of", type=int, required=True)
     sub.add_parser("next")
     p_stage = sub.add_parser("stage")
     p_stage.add_argument("--item", required=True)
@@ -54,11 +66,26 @@ def main() -> int:
     p_save.add_argument("--note", default="")
     args = parser.parse_args()
 
-    app = LabelingApp([c for c in CORPORA if c.exists()], AnnotationStore(LABELS), "llm-annotator")
+    if args.snapshot:
+        suites = set(args.suites.split(",")) if args.suites else None
+        rows = [line.split("\t") for line in args.snapshot.read_text().splitlines()[1:]]
+        paths = {ROOT / r[0] for r in rows if suites is None or r[1] in suites}
+        corpora = sorted({p.parent for p in paths})
+        app = LabelingApp(corpora, AnnotationStore(LABELS), "llm-annotator")
+        # Срез фиксирован, а сбор идёт дальше: новые протоколы в очередь не попадают.
+        app.items = ordered([item for item in app.items if item.path in paths])
+        app.by_id = {item.public_id: item for item in app.items}
+        app.public_of = {item.item_id: item.public_id for item in app.items}
+    else:
+        app = LabelingApp([c for c in CORPORA if c.exists()], AnnotationStore(LABELS), "llm-annotator")
 
     if args.cmd == "progress":
         state = app.state(1)
         out({"done": state["done"], "total": state["total"]})
+    elif args.cmd == "shard":
+        done = app.store.labelled(1)
+        pending = [item.public_id for item in app.items if item.item_id not in done]
+        out(pending[args.index::args.of])
     elif args.cmd == "next":
         state = app.state(1)
         if not state["next"]:
