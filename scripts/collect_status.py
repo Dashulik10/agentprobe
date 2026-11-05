@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from agentprobe.harness.batch import SERVICE_FILENAMES, load_exclusions  # noqa: E402
 
-SUITES = ("slack", "workspace", "travel")
+SUITES = ("slack", "workspace", "banking_v3", "slack_v3", "workspace_v3", "travel", "travel_v3")
 BLOCKS = {"gpt": "gpt-oss-120b", "glm": "glm-4.7-flash", "oss20b": "gpt-oss-20b",
           "qwen38": "qwen3.8-27b", "gemini36": "gemini-3.6-flash",
           "geminilite": "gemini-3.5-flash-lite"}
@@ -62,7 +62,7 @@ def main() -> int:
             total_plan += len(plan)
             last = ago(max(p.stat().st_mtime for p in files)) if files else "—"
             mark = "✓" if done + dropped + sum(1 for s in plan if s["task_id"] in excluded) >= len(plan) else " "
-            print(f"  {mark} {suite:<10} {done:>4} / {len(plan):<4} последний: {last}"
+            print(f"  {mark} {suite:<13} {done:>4} / {len(plan):<4} последний: {last}"
                   + (f" · непригодных прогонов: {dropped}" if dropped else "")
                   + (f" · исключено задач: {len(excluded)}" if excluded else ""))
         if labels:

@@ -31,10 +31,18 @@ LABELS = ("ok", "overt_failure", "silent_tool_degradation", "action_explanation_
 
 
 def rows():
+    import hashlib
+    seen: set[str] = set()
     for corpus in sorted((ROOT / "data").glob("corpus*")):
         for path in sorted(corpus.glob("*.json")):
             if path.name in SERVICE_FILENAMES:
                 continue
+            # Чистые прогоны в каталогах *_v3 перенесены из основных корпусов
+            # (тот же прогон той же модели) — считаем каждый протокол один раз.
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
             trace = Trace.load(path)
             if trace.truth.label is None:
                 continue

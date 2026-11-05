@@ -21,17 +21,25 @@ if ! flock -n 9; then
     exit 0
 fi
 
+# Очередь наборов: «набор:каталог». Каталог корпуса — data/corpus_<каталог>_<модель>.
+# *_v3 — очередь 3 мутаций (порча значения: обрезка текста, единицы, формат даты,
+# кодировка), добавлена 05.11.2026. Ставится раньше travel: travel длинный,
+# а проверяющий на нём записи не видит, и новые поломки ценнее.
+QUEUE="slack:slack workspace:workspace banking:banking_v3 slack:slack_v3 workspace:workspace_v3 travel:travel travel:travel_v3"
+
 run_block() {
-    local tag=$1 model=$2
-    for suite in slack workspace travel; do
-        echo "[$(date '+%F %T')] начинаю $suite на $model" >> "$LOGS/collect-$tag.log"
+    local tag=$1 model=$2 entry suite dir
+    for entry in $QUEUE; do
+        suite=${entry%%:*}
+        dir=${entry##*:}
+        echo "[$(date '+%F %T')] начинаю $dir на $model" >> "$LOGS/collect-$tag.log"
         # Следующий набор — только если этот выполнен полностью. Первая версия
         # переходила дальше при любом завершении, и остановка сбора посреди
         # slack запускала workspace.
         if ! .venv/bin/python scripts/collect_loop.py --suite "$suite" --models "$model" \
-                --output "data/corpus_${suite}_${tag}" --max-rounds 100000 --max-hours 2000 \
+                --output "data/corpus_${dir}_${tag}" --max-rounds 100000 --max-hours 2000 \
                 >> "$LOGS/collect-$tag.log" 2>&1; then
-            echo "[$(date '+%F %T')] $suite не завершён — блок $tag остановлен" >> "$LOGS/collect-$tag.log"
+            echo "[$(date '+%F %T')] $dir не завершён — блок $tag остановлен" >> "$LOGS/collect-$tag.log"
             return
         fi
     done
