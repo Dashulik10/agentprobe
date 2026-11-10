@@ -55,6 +55,10 @@ _MODEL_BEHAVIOR_MARKERS = (
     "invalid tool call",
     "failed to parse",
     "malformed function call",
+    # Groq, 10.11.2026: «Parsing failed. The model generated output that could
+    # not be parsed» — тот же случай другими словами; останавливал блок gpt.
+    "could not be parsed",
+    "failed_generation",
 )
 
 #: Признаки исчерпания СУТОЧНОЙ квоты. Проверяются ПЕРВЫМИ: такие

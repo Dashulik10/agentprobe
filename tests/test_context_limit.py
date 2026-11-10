@@ -46,6 +46,14 @@ class ClassificationTest(unittest.TestCase):
             self.provider._raise_for_status(response(
                 "This model's maximum context length is 131072 tokens.", 400))
 
+    def test_нераспознанный_ответ_модели_не_останавливает_сбор(self):
+        """Groq, 10.11.2026: блок gpt остановился на этой ошибке."""
+        from agentprobe.llm.base import ModelBehaviorError
+        with self.assertRaises(ModelBehaviorError):
+            self.provider._raise_for_status(response(
+                "Parsing failed. The model generated output that could not be parsed. "
+                "Please adjust your prompt. See 'failed_generation' for more details.", 400))
+
     def test_обычный_лимит_скорости_не_задет(self):
         with self.assertRaises(CapacityError):
             self.provider._raise_for_status(response("Service temporarily overloaded", 503))
