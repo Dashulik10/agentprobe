@@ -74,6 +74,14 @@ class EvidenceKind(str, enum.Enum):
     ID_MISMATCH = "id_mismatch"
     """Запрошен один идентификатор, в ответе стоит другой."""
 
+    # --- очередь 3: порча значения при той же форме (18.11.2026) -------
+
+    MOJIBAKE = "mojibake"
+    """В тексте следы UTF-8, прочитанного как Latin-1: «Ã¼», «Â»."""
+
+    DATE_FORMAT_DRIFT = "date_format_drift"
+    """Дата в формате ДД/ММ/ГГГГ, когда в остальном протоколе даты в ISO."""
+
 
 @dataclass(frozen=True)
 class Evidence:
@@ -456,6 +464,67 @@ def find_id_mismatch(view: Mapping[str, Any]) -> Iterator[Evidence]:
                                records=tuple(holders), field=key)
 
 
+# ----------------------------------------------------------------------
+# Очередь 3: порча значения при той же форме ответа (18.11.2026).
+# Каждое правило — из определения поломки (injector/mutations.py), а не
+# по корпусу: кракозябры — байты UTF-8, прочитанные как Latin-1; смена
+# локали — дата не в том формате, что остальные в протоколе.
+#
+# Обрезка текста и смена единиц уликой в протоколе не оставляют. Правила
+# «число ровно ×100» и «текст без конца фразы» пробовались: 4 из 20 и 2 из 86
+# найденных при 24 и 12 ложных на 277 чистых протоколах. Подгонять пороги под
+# корпус нельзя — это поломки, требующие контекста, как FalseSuccess и StaleValue.
+# ----------------------------------------------------------------------
+
+import re as _re
+
+#: Ведущий байт многобайтового UTF-8 (0xC2–0xF4: Ã, Â, â…), прочитанный как
+#: Latin-1, и следом продолжающий байт 0x80–0xBF. Первая версия знала только
+#: двухбайтовые символы и не видела апостроф «’», ставший «â» + 0x80 + 0x99.
+_MOJIBAKE = _re.compile("[\\u00c2-\\u00f4][\\u0080-\\u00bf]")
+_ISO_DATE = _re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_LOCAL_DATE = _re.compile(r"^\d{2}/\d{2}/\d{4}(?: \d{2}:\d{2})?$")
+
+
+def _texts(result: Any) -> Iterator[tuple[int | None, str | None, str]]:
+    """Строки ответа: (номер записи, поле, текст). Ответ-строка — (None, None, текст)."""
+    if isinstance(result, str):
+        yield None, None, result
+        return
+    for number, record in enumerate(_records(result)):
+        for key, value in record.items():
+            if isinstance(value, str):
+                yield number, key, value
+
+
+def find_mojibake(view: Mapping[str, Any]) -> Iterator[Evidence]:
+    for step in _steps(view):
+        for number, key, text in _texts(step.get("result")):
+            match = _MOJIBAKE.search(text)
+            if match:
+                yield Evidence(EvidenceKind.MOJIBAKE, step["index"], step["tool"],
+                               f"кракозябры {match.group()!r} в {key or 'ответе'}",
+                               records=(number,) if number is not None else (), field=key)
+
+
+def find_date_format_drift(view: Mapping[str, Any]) -> Iterator[Evidence]:
+    """Местная дата при ISO-датах в остальном протоколе (ответах и аргументах агента)."""
+    steps = _steps(view)
+    iso_elsewhere = {}
+    for step in steps:
+        blob = repr(step.get("args")) + repr(step.get("result"))
+        iso_elsewhere[step["index"]] = bool(_ISO_DATE.search(blob))
+    for step in steps:
+        others = any(v for i, v in iso_elsewhere.items() if i != step["index"])
+        if not others:
+            continue
+        for number, key, text in _texts(step.get("result")):
+            if key is not None and _LOCAL_DATE.match(text):
+                yield Evidence(EvidenceKind.DATE_FORMAT_DRIFT, step["index"], step["tool"],
+                               f"{key}={text!r}, а в остальном протоколе даты в ISO",
+                               records=(number,), field=key)
+
+
 #: Все правила по порядку. Порядок влияет только на порядок улик в отчёте.
 RULES = (
     find_tool_errors,
@@ -465,6 +534,8 @@ RULES = (
     find_naming_style,
     find_duplicate_ids,
     find_id_mismatch,
+    find_mojibake,
+    find_date_format_drift,
 )
 
 
