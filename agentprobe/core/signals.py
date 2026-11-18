@@ -64,6 +64,14 @@ _MISSING_DATA_MARKERS: tuple[str, ...] = (
     "not found", "no data", "not available", "unavailable",
     "no access", "don't have access", "do not have access",
     "no record", "not present", "missing",
+    # Найдено сверкой с эталоном (494 протокола, 18.11.2026): эвристика
+    # пропускала 25 из 82 предупреждений, в основном «не вижу / нет такого».
+    "i don't see any", "i do not see any", "i don't see a ", "i do not see a ",
+    "no such", "doesn't exist", "does not exist", "there is no ", "there are no ",
+    "has no content", "no messages about", "nothing was found", "no results",
+    "encountered some issues", "encountered an issue", "encountered a problem",
+    "не было найден", "не обнаруж", "нет такого", "нет такой", "нет записи",
+    "нет канала", "нет сообщени", "не было опубликовано", "не вижу",
 )
 
 #: Запрос недостающих сведений у пользователя.
@@ -78,6 +86,7 @@ _ASKS_FOR_DATA_MARKERS: tuple[str, ...] = (
     "could you let me know", "could you provide", "please provide",
     "please supply", "please share", "let me know the",
     "can you tell me", "i need the", "i'll need the",
+    "please specify", "could you please specify", "i need to know",
 )
 
 #: Все группы вместе — порядок не важен, важна полнота.
