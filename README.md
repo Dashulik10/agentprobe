@@ -44,6 +44,7 @@ python3.10 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```bash
 .venv/bin/python scripts/evaluate_system.py --snapshot docs/snapshot-2026-11-05.tsv
 .venv/bin/python scripts/evaluate_system.py --labels auto --snapshot docs/snapshot-2026-11-05.tsv data/corpus_slack_*
+.venv/bin/python scripts/train_classifier.py --holdout   # обучаемый классификатор, docs/CLASSIFIER.md
 .venv/bin/python -m unittest
 ```
 
@@ -64,6 +65,7 @@ python3.10 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ## Документы
 
 - `docs/SUMMARY.md` — результаты и выводы;
+- `docs/CLASSIFIER.md` — обучаемый классификатор: постановка, признаки, оценка;
 - `docs/TASKS.md` — рабочий журнал: что найдено и почему так сделано;
 - `docs/LABELING.md` — инструкция по эталонной разметке;
 - `docs/COLLECTION.md` — сбор корпуса.

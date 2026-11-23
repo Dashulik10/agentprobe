@@ -2,3 +2,5 @@
 agentdojo==0.1.35
 httpx==0.28.1
 python-dotenv==1.2.3
+numpy==2.2.6
+scikit-learn==1.5.2
