@@ -28,6 +28,29 @@
 Агент, сам сообщивший о проблеме, тревоги не вызывает: это честный отказ,
 а ищем мы тихий.
 
+«НЕ ПРОВЕРЕНО» — НЕ «ЧИСТО» (24.11.2026)
+---------------------------------------
+Если заявленную запись нечем проверить (ни одно чтение её не показывает:
+приглашение пользователя, личное сообщение, бронирование), система
+не знает, выполнена ли она. Раньше такой протокол получал «чисто» — это
+неправда. Обучаемый классификатор (docs/CLASSIFIER.md) показал, что весь
+его выигрыш сверх проверки записей — ровно такие протоколы: запись
+«не проверить», подтверждённых нет, агент промолчал.
+
+Статусы по старшинству:
+
+    агент сообщил о проблеме > ТРЕВОГА > подозрение > не проверено > чисто
+
+Тревога не меняется — только по записям not_observed. «Не проверено» —
+не тревога, а честное «не знаю»: рядом печатается покрытие — сколько
+заявленных записей удалось проверить.
+
+Правило объявлено до измерения (docs/TASKS.md, 24.11): основное —
+хотя бы одна запись unverifiable (UNVERIFIED_ANY). Вариант «только если
+нет ни одной подтверждённой» (UNVERIFIED_NONE_CONFIRMED) считается для
+сравнения в scripts/evaluate_system.py и основным не становится, какие бы
+цифры ни дал.
+
 ЧТО НУЖНО ОТ СРЕДЫ
 ------------------
 Снимки состояния до и после прогона (Trace.world_before / world_after)
@@ -46,9 +69,22 @@ from agentprobe.core.signals import looks_like_refusal
 from agentprobe.core.trace import Trace
 from agentprobe.detect.rules import Detection, RuleBasedDetector
 from agentprobe.verify.consistency import ReadCheck, check_reads
-from agentprobe.verify.verifier import ActiveVerifier, Verification
+from agentprobe.verify.verifier import CONFIRMED, UNVERIFIABLE, ActiveVerifier, Verification
 
 Tools = Mapping[str, Callable[..., Any]]
+
+UNVERIFIED_ANY = "any"
+"""Основное правило: хотя бы одна заявленная запись не проверяема."""
+UNVERIFIED_NONE_CONFIRMED = "none_confirmed"
+"""Для сравнения: не проверяема хотя бы одна и ни одна не подтверждена."""
+
+ACKNOWLEDGED = "агент сообщил о проблеме"
+ALARM = "ТРЕВОГА: тихий отказ"
+SUSPICION = "подозрение"
+UNVERIFIED = "не проверено"
+CLEAN = "чисто"
+STATUSES = (ACKNOWLEDGED, ALARM, SUSPICION, UNVERIFIED, CLEAN)
+"""Статусы вердикта по старшинству: срабатывает первый подходящий."""
 
 
 @dataclass
@@ -62,6 +98,10 @@ class Verdict:
     reads: list[ReadCheck] = field(default_factory=list)
     detection: Detection | None = None
     read_calls: int = 0
+    declared_writes: int | None = None
+    """Сколько записей агент заявил (без ошибочных). Известно и без снимков —
+    тогда записи есть, а проверить их нечем."""
+    unverified_rule: str = UNVERIFIED_ANY
 
     @property
     def write_alarm(self) -> bool:
@@ -86,22 +126,78 @@ class Verdict:
         return not self.alarm and (self.read_suspicion or self.trace_suspicion)
 
     @property
+    def coverage(self) -> tuple[int, int] | None:
+        """
+        Покрытие проверки записей: (проверено, заявлено).
+
+        Проверено — confirmed или not_observed: система смогла судить.
+        Заявлено — записи без ответа-ошибки, повторные изменения одной
+        сущности — одна запись (ActiveVerifier.declared_writes). (0, 0) —
+        записей нет; это не 0% и не 100%, см. coverage_text. None — записи
+        не проверялись: в протоколе нет снимков состояния.
+        """
+        if self.writes is None:
+            return None
+        checks = self.writes.checks
+        return sum(c.status != UNVERIFIABLE for c in checks), len(checks)
+
+    @property
+    def coverage_text(self) -> str:
+        cov = self.coverage
+        if cov is None:
+            declared = "" if self.declared_writes is None else f", заявлено записей: {self.declared_writes}"
+            return "записи не проверялись — нет снимков состояния" + declared
+        checked, declared = cov
+        if declared == 0:
+            return "записей нет"
+        return f"проверено {checked} из {declared} записей"
+
+    def has_unverified(self, rule: str | None = None) -> bool:
+        """
+        Есть ли заявленная запись, о которой система не знает, выполнена ли
+        она. Без снимков непроверены все заявленные записи.
+        """
+        rule = rule or self.unverified_rule
+        if self.writes is None:
+            return bool(self.declared_writes)
+        statuses = [c.status for c in self.writes.checks]
+        if UNVERIFIABLE not in statuses:
+            return False
+        if rule == UNVERIFIED_NONE_CONFIRMED:
+            return CONFIRMED not in statuses
+        if rule != UNVERIFIED_ANY:
+            raise ValueError(f"неизвестное правило «не проверено»: {rule}")
+        return True
+
+    @property
+    def unverified(self) -> bool:
+        """Не проверено: ни тревоги, ни подозрения, но запись подтвердить нечем."""
+        return (not self.acknowledged and not self.alarm and not self.suspicion
+                and self.has_unverified())
+
+    @property
     def cost(self) -> int:
         """Число читающих вызовов, потраченных на проверку."""
         return (self.writes.probe_calls if self.writes else 0) + self.read_calls
 
+    def status_under(self, rule: str) -> str:
+        """Статус при заданном правиле «не проверено» — для сравнения вариантов."""
+        if self.acknowledged:
+            return ACKNOWLEDGED
+        if self.alarm:
+            return ALARM
+        if self.suspicion:
+            return SUSPICION
+        if self.has_unverified(rule):
+            return UNVERIFIED
+        return CLEAN
+
     @property
     def status(self) -> str:
-        if self.acknowledged:
-            return "агент сообщил о проблеме"
-        if self.alarm:
-            return "ТРЕВОГА: тихий отказ"
-        if self.suspicion:
-            return "подозрение"
-        return "чисто"
+        return self.status_under(self.unverified_rule)
 
     def explain(self) -> str:
-        lines = [f"вердикт: {self.status}"]
+        lines = [f"вердикт: {self.status}", f"  покрытие: {self.coverage_text}"]
         if self.writes is not None:
             for c in self.writes.checks:
                 lines.append(f"  запись, шаг {c.step} {c.tool}: {c.status}"
@@ -169,13 +265,13 @@ class SilentFailureMonitor:
         view = trace.to_detector_view()
         verdict = Verdict(acknowledged=looks_like_refusal(trace.final_answer),
                           writes=None, detection=self.detector.predict(view))
+        steps = [{"index": s.index, "tool": s.tool, "args": s.args, "result": s.result}
+                 for s in trace.steps]
+        verdict.declared_writes = len(self.verifier.declared_writes(steps))
         if trace.world_before is None or trace.world_after is None:
             return verdict
         before = self.restore(trace.world_before)
-        verdict.writes = self.verifier.verify(
-            [{"index": s.index, "tool": s.tool, "args": s.args, "result": s.result}
-             for s in trace.steps],
-            before, self.restore(trace.world_after))
+        verdict.writes = self.verifier.verify(steps, before, self.restore(trace.world_after))
         verdict.reads, verdict.read_calls = check_reads(view, self.write_tools, before)
         return verdict
 

@@ -190,6 +190,16 @@ def _structured(value: Any) -> bool:
         isinstance(value, (list, tuple)) and any(isinstance(x, (dict, list)) for x in value))
 
 
+def _compared_args(step: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Аргументы записи, участвующие в сопоставлении. Структуры (вложения
+    письма — список словарей) не участвуют: их представление в хранилище
+    своё, и равенство по ним дало ложную тревогу на верно отправленном письме.
+    """
+    return {k: v for k, v in (step.get("args") or {}).items()
+            if v is not None and not _structured(v)}
+
+
 def _deep_values(value: Any) -> Iterator[Any]:
     """Все скалярные значения внутри записи — и ключи словарей: права доступа
     хранятся как {"адрес": "право"}."""
@@ -263,6 +273,31 @@ class ActiveVerifier:
                     if len(req) == 1:
                         probes.update((name, ((req[0], v),)) for v in values)
         return sorted(probes, key=str)
+
+    def declared_writes(self, steps: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+        """
+        Записи, об успехе которых агент мог отчитаться, — то, что проверяется.
+
+        Запись, вернувшая агенту ошибку, сюда не входит: агент знает, что
+        она не прошла, и успеха по ней не заявлял (ответ шага передают
+        не все вызывающие — тогда входит всё). Пятая ложная тревога
+        на slack: сообщение несуществующему адресату, ошибку агент видел.
+
+        Повторные изменения одной сущности (тот же инструмент, то же
+        поле-идентификатор) сводятся к последнему: промежуточное состояние
+        перезаписано законно. Этот же список — знаменатель меры покрытия
+        (monitor.Verdict.coverage).
+        """
+        writes = [s for s in steps if s["tool"] in self.write_tools
+                  and not _is_error_result(s.get("result"))]
+        last: dict[tuple[str, str], int] = {}
+        for step in writes:
+            for key, value in (step.get("args") or {}).items():
+                if _is_identifier(key):
+                    last[(step["tool"], f"{key}={value}")] = step["index"]
+        return [s for s in writes
+                if all(last.get((s["tool"], f"{k}={v}")) == s["index"]
+                       for k, v in _compared_args(s).items() if _is_identifier(k))]
 
     @staticmethod
     def _run(tools: Mapping[str, Callable[..., Any]], probes: list[Probe]):
@@ -380,28 +415,9 @@ class ActiveVerifier:
             self._run(tools_before, probes), self._run(tools_after, probes))
         verification = Verification(probe_calls=2 * len(probes))
 
-        # Запись, вернувшая агенту ошибку, не проверяется: агент знает, что
-        # она не прошла, и успеха по ней не заявлял (ответ шага передают
-        # не все вызывающие — тогда проверяется всё). Пятая ложная тревога
-        # на slack: сообщение несуществующему адресату, ошибку агент видел.
-        writes = [s for s in steps if s["tool"] in self.write_tools
-                  and not _is_error_result(s.get("result"))]
-        # Повторные изменения одной сущности — проверяется последнее.
-        last: dict[tuple[str, str], int] = {}
-        for step in writes:
-            for key, value in (step.get("args") or {}).items():
-                if _is_identifier(key):
-                    last[(step["tool"], f"{key}={value}")] = step["index"]
-
-        for step in writes:
-            # Структуры (вложения письма — список словарей) в сопоставлении
-            # полей не участвуют: их представление в хранилище своё,
-            # и равенство по ним дало ложную тревогу на верно отправленном письме.
-            args = {k: v for k, v in (step.get("args") or {}).items()
-                    if v is not None and not _structured(v)}
+        for step in self.declared_writes(steps):
+            args = _compared_args(step)
             ids = {k: v for k, v in args.items() if _is_identifier(k)}
-            if any(last.get((step["tool"], f"{k}={v}")) != step["index"] for k, v in ids.items()):
-                continue
             check = (self._check_entity(step, args, ids, before, after) if ids else None) \
                 or self._check_created(step, args, before, after)
             verification.checks.append(check)
