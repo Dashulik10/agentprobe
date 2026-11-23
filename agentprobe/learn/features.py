@@ -73,7 +73,9 @@ from agentprobe.verify.verifier import CONFIRMED, NOT_OBSERVED, UNVERIFIABLE
 
 #: Версия набора признаков. Меняется при любом изменении извлечения —
 #: входит в хэш кэша, чтобы старая таблица не подхватилась молча.
-FEATURE_VERSION = "1"
+FEATURE_VERSION = "2"
+# 2 (24.11.2026): проверяющий подтверждает создание по следу созданной
+# сущности (verify/verifier.py) — меняются writes_confirmed/writes_unverifiable.
 
 
 def _all_write_tools() -> frozenset[str]:

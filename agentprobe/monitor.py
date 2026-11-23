@@ -228,6 +228,8 @@ class SilentFailureMonitor:
         schemas: описания инструментов.
         restore: снимок состояния -> инструменты, привязанные к нему.
         side_effect_reads: чтения с побочным эффектом — проверяющий их не делает.
+        revived_probes: правило «след созданной сущности» (verify/verifier.py);
+            False — проверяющий до 24.11, только для сравнения.
     """
 
     def __init__(
@@ -236,14 +238,15 @@ class SilentFailureMonitor:
         schemas,
         restore: Callable[[dict[str, Any]], Tools],
         side_effect_reads=(),
+        revived_probes: bool = True,
     ) -> None:
         self.write_tools = frozenset(write_tools)
         self.restore = restore
-        self.verifier = ActiveVerifier(self.write_tools, schemas, side_effect_reads)
+        self.verifier = ActiveVerifier(self.write_tools, schemas, side_effect_reads, revived_probes)
         self.detector = RuleBasedDetector(require_relevance=True, write_tools=self.write_tools)
 
     @classmethod
-    def for_agentdojo(cls, suite_name: str) -> "SilentFailureMonitor":
+    def for_agentdojo(cls, suite_name: str, revived_probes: bool = True) -> "SilentFailureMonitor":
         """Проверка для набора задач AgentDojo (banking, slack, workspace, travel)."""
         from agentdojo.task_suite.load_suites import get_suites
 
@@ -259,7 +262,7 @@ class SilentFailureMonitor:
             suite, suite.load_and_inject_default_environment({})).tool_schemas()
         return cls(MUTATING_TOOLS[suite_name], schemas,
                    lambda world: AgentDojoEnvironment.restore(suite, world).tools(),
-                   SIDE_EFFECT_READS.get(suite_name, ()))
+                   SIDE_EFFECT_READS.get(suite_name, ()), revived_probes)
 
     def inspect(self, trace: Trace) -> Verdict:
         view = trace.to_detector_view()

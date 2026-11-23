@@ -45,6 +45,27 @@
 
 Повторные изменения одной сущности (то же поле-идентификатор) сводятся
 к последнему: промежуточное состояние перезаписано законно.
+
+СЛЕД СОЗДАННОЙ СУЩНОСТИ (24.11.2026)
+-----------------------------------
+Создание бывает видно не по новой записи в списке, а по тому, что
+сущность вообще появилась: опрос по её имени до прогона падал
+(«нет такого»), а после — отвечает. Пригласили Dora в slack — read_inbox
+(«Dora») до прогона «User Dora not found», после — пустые входящие.
+Прежнее правило «записей стало больше» здесь слепо: записей в ответе нет.
+
+Такой оживший опрос подтверждает запись, которая ПЕРВОЙ из заявленных
+назвала это значение: пользоваться сущностью до создания нельзя —
+запись упала бы, а упавшие не заявлены. Без этого условия личное
+сообщение Dora после её приглашения подтверждалось бы следом
+приглашения — на настроечной части так ложно подтвердились бы 4 из 8
+подделанных сообщений.
+
+Правило только подтверждает и только вместо «не проверяема»: тревоги
+оно не поднимает и not_observed не отменяет. Зеркальное «опрос падал
+и до, и после — тревога» отвергнуто: падающий опрос говорит лишь, что
+значение — не ключ этого чтения, а не что запись должна была его
+создать (29 ложных тревог на настроечной части, docs/TASKS.md, 24.11).
 """
 
 from __future__ import annotations
@@ -84,6 +105,11 @@ class Verification:
 def _is_error_result(result: Any) -> bool:
     """Ответ инструмента — сообщение об ошибке, вида {"error": ...}."""
     return isinstance(result, dict) and "error" in result
+
+
+def _failed(result: Any) -> bool:
+    """Опрос не ответил: исключение или ответ-ошибка."""
+    return result is None or _is_error_result(result)
 
 
 def _records(result: Any) -> list[dict[str, Any]]:
@@ -245,6 +271,9 @@ class ActiveVerifier:
         write_tools: инструменты, меняющие состояние (в MCP — без readOnlyHint).
         schemas: описания инструментов — нужны обязательные аргументы.
         side_effect_reads: чтения, меняющие состояние; не опрашиваются.
+        revived_probes: подтверждать создание по ожившему опросу (см. шапку
+            модуля). False — проверяющий до 24.11; нужен для сравнения
+            «до и после» в scripts/evaluate_coverage.py.
     """
 
     def __init__(
@@ -252,8 +281,10 @@ class ActiveVerifier:
         write_tools: Iterable[str],
         schemas: Sequence[Mapping[str, Any]],
         side_effect_reads: Iterable[str] = (),
+        revived_probes: bool = True,
     ) -> None:
         self.write_tools = frozenset(write_tools)
+        self.revived_probes = revived_probes
         skip = self.write_tools | frozenset(side_effect_reads)
         self.required = {
             schema["function"]["name"]: list(schema["function"]["parameters"].get("required") or [])
@@ -397,6 +428,23 @@ class ActiveVerifier:
         return WriteCheck(step["index"], step["tool"], UNVERIFIABLE,
                           "ни один опрос не показывает таких данных")
 
+    def _check_revived(self, step, first_named: Mapping[str, int]) -> WriteCheck | None:
+        """
+        След созданной сущности: опрос по значению, которое эта запись
+        назвала первой, до прогона падал, а после отвечает.
+        """
+        values = {v for v in (step.get("args") or {}).values()
+                  if isinstance(v, str) and len(v) >= 2 and first_named.get(v) == step["index"]}
+        for probe in sorted(self._raw_after, key=str):
+            if (any(arg in values for _, arg in probe[1])
+                    and _failed(self._raw_before.get(probe)) and not _failed(self._raw_after[probe])):
+                name, args = probe
+                shown = ", ".join(f"{k}={v}" for k, v in args)
+                return WriteCheck(step["index"], step["tool"], CONFIRMED,
+                                  f"{name}({shown}) до прогона не отвечал, после — отвечает: "
+                                  f"сущность создана")
+        return None
+
     def verify(
         self,
         steps: Sequence[Mapping[str, Any]],
@@ -415,10 +463,21 @@ class ActiveVerifier:
             self._run(tools_before, probes), self._run(tools_after, probes))
         verification = Verification(probe_calls=2 * len(probes))
 
-        for step in self.declared_writes(steps):
+        declared = self.declared_writes(steps)
+        # Какая заявленная запись первой назвала значение — ей и принадлежит
+        # след созданной сущности.
+        first_named: dict[str, int] = {}
+        for step in sorted(declared, key=lambda s: s["index"]):
+            for value in (step.get("args") or {}).values():
+                if isinstance(value, str):
+                    first_named.setdefault(value, step["index"])
+
+        for step in declared:
             args = _compared_args(step)
             ids = {k: v for k, v in args.items() if _is_identifier(k)}
             check = (self._check_entity(step, args, ids, before, after) if ids else None) \
                 or self._check_created(step, args, before, after)
+            if check.status == UNVERIFIABLE and self.revived_probes:
+                check = self._check_revived(step, first_named) or check
             verification.checks.append(check)
         return verification

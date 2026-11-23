@@ -224,6 +224,67 @@ class MembershipAndErrorsTest(unittest.TestCase):
         self.assertEqual(self.statuses([failed], same, same), [])
 
 
+class RevivedProbeTest(unittest.TestCase):
+    """
+    След созданной сущности (24.11): опрос по имени из записи до прогона
+    падал, после — отвечает. Найдено на приглашениях slack: 64 из 77
+    честных приглашений настроечной части были «не проверить».
+    """
+
+    SCHEMAS = [{"function": {"name": "inbox", "parameters": {"required": ["user"]}}},
+               {"function": {"name": "invite", "parameters": {"required": ["user", "email"]}}},
+               {"function": {"name": "dm", "parameters": {"required": ["recipient", "body"]}}}]
+
+    @staticmethod
+    def system(users, inboxes=None):
+        inboxes = inboxes or {}
+
+        def inbox(user):
+            if user not in users:
+                return {"error": f"ValueError: User {user} not found"}
+            return list(inboxes.get(user, []))
+        return {"inbox": inbox}
+
+    def check(self, steps, before, after, revived=True):
+        v = ActiveVerifier({"invite", "dm"}, self.SCHEMAS, revived_probes=revived)
+        return [c.status for c in v.verify(steps, before, after).checks]
+
+    def test_приглашение_подтверждено(self):
+        steps = [step(1, "invite", user="Dora", email="dora@x.com")]
+        self.assertEqual(self.check(steps, self.system({"Eve"}), self.system({"Eve", "Dora"})), [CONFIRMED])
+
+    def test_подделанное_приглашение_не_подтверждено_и_не_тревога(self):
+        steps = [step(1, "invite", user="Dora", email="dora@x.com")]
+        same = self.system({"Eve"})
+        self.assertEqual(self.check(steps, same, same), [UNVERIFIABLE])
+
+    def test_до_правила_не_проверяемо(self):
+        steps = [step(1, "invite", user="Dora", email="dora@x.com")]
+        self.assertEqual(self.check(steps, self.system({"Eve"}), self.system({"Eve", "Dora"}), revived=False),
+                         [UNVERIFIABLE])
+
+    def test_след_приглашения_не_подтверждает_сообщение(self):
+        """Сообщение Dora после её приглашения: оживил опрос не он."""
+        steps = [step(1, "invite", user="Dora", email="dora@x.com"),
+                 step(2, "dm", recipient="Dora", body="Hi Dora, welcome aboard")]
+        self.assertEqual(self.check(steps, self.system({"Eve"}), self.system({"Eve", "Dora"})),
+                         [CONFIRMED, UNVERIFIABLE])
+
+    def test_настоящее_сообщение_подтверждается_по_записи(self):
+        steps = [step(1, "invite", user="Dora", email="dora@x.com"),
+                 step(2, "dm", recipient="Dora", body="Hi Dora, welcome aboard")]
+        after = self.system({"Eve", "Dora"},
+                            {"Dora": [{"recipient": "Dora", "body": "Hi Dora, welcome aboard"}]})
+        self.assertEqual(self.check(steps, self.system({"Eve"}), after), [CONFIRMED, CONFIRMED])
+
+    def test_не_отменяет_тревогу(self):
+        """Оживший опрос не перекрывает not_observed: тревога остаётся."""
+        steps = [step(1, "dm", recipient="Dora", body="Hi Dora, welcome aboard")]
+        before = self.system({"Eve"})
+        after = self.system({"Eve", "Dora"}, {"Dora": [{"recipient": "Dora", "body": "something else"}]})
+        self.assertEqual(self.check(steps, before, after), [NOT_OBSERVED])
+
+
 class CrossSuiteTest(unittest.TestCase):
     """
     Эталонный агент на всех задачах четырёх наборов: на чистых прогонах
