@@ -120,3 +120,7 @@ agentprobe preflight --suite slack --write
 - `docs/TASKS.md` — рабочий журнал: что найдено и почему так сделано;
 - `docs/LABELING.md` — инструкция по эталонной разметке;
 - `docs/COLLECTION.md` — сбор корпуса.
+
+## Лицензия
+
+MIT — см. `LICENSE`.

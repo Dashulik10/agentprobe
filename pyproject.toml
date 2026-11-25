@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Поиск тихих отказов агента: поломки инструментов, протоколы, проверка по состоянию системы"
 readme = "README.md"
 requires-python = ">=3.10"
+license = {text = "MIT"}
 # Ядро (перехват, поломки, протокол, проверяющий, детектор) — только
 # стандартная библиотека. httpx и python-dotenv — агент на модели
 # и сбор корпуса (agentprobe/llm, scripts/collect_corpus.py).
