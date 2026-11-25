@@ -113,6 +113,7 @@ class OpenAICompatibleProvider(LLMProvider):
         max_retries: int = 3,
         max_wait_s: float = 65.0,
         on_wait: Callable[[str, float, int], None] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         if spec.provider not in PROVIDERS:
             raise ProviderError(
@@ -160,6 +161,12 @@ class OpenAICompatibleProvider(LLMProvider):
         self.on_wait = on_wait
         """Вызывается перед ожиданием: (модель, секунды, номер попытки)."""
 
+        self.extra = dict(extra or {})
+        """
+        Дополнительные поля тела запроса, например {"temperature": 0}
+        у LLM-судьи (agentprobe/judge/). Сбор корпуса их не задаёт.
+        """
+
     @property
     def label(self) -> str:
         return self.spec.full_name
@@ -176,6 +183,7 @@ class OpenAICompatibleProvider(LLMProvider):
         переключением на другую модель — см. _should_wait().
         """
         payload: dict[str, Any] = {
+            **self.extra,
             "model": self.spec.model_id,
             "messages": messages,
         }
