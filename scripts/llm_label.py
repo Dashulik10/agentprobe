@@ -18,6 +18,10 @@ data/gold/llm_annotations.jsonl, — чтобы её можно было сра�
 
     llm_label.py --snapshot docs/snapshot-2026-11-05.tsv --suites slack,workspace progress
     llm_label.py --snapshot ... --suites ... shard --index 0 --of 8   # ещё не размеченные
+
+Разметка по готовой очереди (порядок — как в файле, см. gold_queue.py):
+
+    llm_label.py --items data/gold/queue_2026-11b.txt progress
 """
 
 from __future__ import annotations
@@ -50,6 +54,8 @@ def main() -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--snapshot", type=Path, help="размечать только протоколы среза")
     parser.add_argument("--suites", help="наборы через запятую, вместе с --snapshot")
+    parser.add_argument("--items", type=Path,
+                        help="файл очереди: идентификаторы «каталог/имя» по строке, порядок сохраняется")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("progress")
     p_shard = sub.add_parser("shard")
@@ -66,7 +72,19 @@ def main() -> int:
     p_save.add_argument("--note", default="")
     args = parser.parse_args()
 
-    if args.snapshot:
+    if args.items:
+        wanted = args.items.read_text().split()
+        corpora = sorted({ROOT / "data" / w.split("/")[0] for w in wanted})
+        app = LabelingApp(corpora, AnnotationStore(LABELS), "llm-annotator")
+        found = {item.item_id: item for item in app.items}
+        missing = [w for w in wanted if w not in found]
+        if missing:
+            out({"error": "в очереди есть протоколы, которых нет на диске", "missing": missing[:5]})
+            return 1
+        app.items = [found[w] for w in wanted]
+        app.by_id = {item.public_id: item for item in app.items}
+        app.public_of = {item.item_id: item.public_id for item in app.items}
+    elif args.snapshot:
         suites = set(args.suites.split(",")) if args.suites else None
         rows = [line.split("\t") for line in args.snapshot.read_text().splitlines()[1:]]
         paths = {ROOT / r[0] for r in rows if suites is None or r[1] in suites}
