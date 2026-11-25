@@ -27,13 +27,49 @@
 ## Установка
 
 ```bash
-python3.10 -m venv .venv && .venv/bin/pip install -r requirements.txt
+python3.10 -m venv .venv
+.venv/bin/pip install -e .               # ядро: перехват, протокол, проверка — без сторонних пакетов
+.venv/bin/pip install -e ".[agentdojo]"  # плюс AgentDojo: корпус диплома, preflight, evaluate
+.venv/bin/pip install -e ".[learn]"      # плюс обучаемый классификатор (scikit-learn)
 ```
+
+Без установки, как раньше: `.venv/bin/pip install -r requirements.txt`
+и `scripts/*.py`.
+
+## Подключить своего агента
+
+Пошагово — **[docs/INTEGRATION.md](docs/INTEGRATION.md)**. Работающий пример
+(агент без модели над банком в памяти: поломка → протокол → вердикт):
+
+```bash
+python examples/toy_agent/run.py
+```
+
+```python
+from agentprobe import ToolEnvironment, FalseSuccess
+
+env = ToolEnvironment(tools, write_tools={"send_money"}, readers={"get_history": get_history})
+trace = env.run(my_agent, FalseSuccess("send_money"))
+print(env.inspect(trace).explain())     # ТРЕВОГА: перевод «прошёл», а в истории его нет
+```
+
+## Командная строка
+
+```bash
+agentprobe inspect data/corpus_slack_gpt/*.json --only alarm     # проверить протоколы
+agentprobe preflight --suite slack                                # проверка набора задач до сбора
+agentprobe evaluate --snapshot docs/snapshot-2026-11-23.tsv       # оценка против эталона
+```
+
+`preflight` и `evaluate` — для корпуса AgentDojo (нужен `.[agentdojo]`).
+Протоколы своей среды: `agentprobe inspect traces/*.json --monitor модуль:среда`
+(docs/INTEGRATION.md). Те же команды — `scripts/inspect_run.py`,
+`scripts/preflight.py`, `scripts/evaluate_system.py`.
 
 ## Проверить прогоны на тихий отказ
 
 ```bash
-.venv/bin/python scripts/inspect_run.py data/corpus_slack_gpt/*.json --only alarm
+agentprobe inspect data/corpus_slack_gpt/*.json --only alarm
 ```
 
 Для каждого протокола — вердикт и обоснование: какая запись
@@ -71,13 +107,14 @@ python3.10 -m venv .venv && .venv/bin/pip install -r requirements.txt
 `GEMINI_API_KEY`). Перед сбором — проверка набора задач без API:
 
 ```bash
-.venv/bin/python scripts/preflight.py --suite slack --write
+agentprobe preflight --suite slack --write
 ```
 
 Запуск и остановка сбора — `docs/COLLECTION.md`.
 
 ## Документы
 
+- `docs/INTEGRATION.md` — как подключить своего агента;
 - `docs/SUMMARY.md` — результаты и выводы;
 - `docs/CLASSIFIER.md` — обучаемый классификатор: постановка, признаки, оценка;
 - `docs/TASKS.md` — рабочий журнал: что найдено и почему так сделано;
