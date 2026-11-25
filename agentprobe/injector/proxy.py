@@ -18,6 +18,8 @@ tools — сам ToolProxy останется прежним.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import time
 from typing import Any, Callable
 
@@ -152,3 +154,34 @@ class ToolProxy:
     def available_tools(self) -> list[str]:
         """Имена доступных инструментов — агент может спросить, что у него есть."""
         return sorted(self.tools)
+
+    def as_functions(self) -> dict[str, Tool]:
+        """
+        Те же инструменты в виде обычных функций, но через перехват.
+
+        Зачем. Свой агент обычно зовёт инструменты как функции —
+        send_money(recipient=..., amount=...), а не proxy.call(имя, аргументы).
+        Обёртка сохраняет имя, докстроку и сигнатуру настоящей функции:
+        фреймворки (LangChain и подобные) строят по ним описания для модели,
+        и подмена должна быть для них незаметной. Позиционные аргументы
+        приводятся к именованным по сигнатуре — в протоколе шаг всегда
+        записан именами аргументов, как его видит проверяющий.
+        """
+        return {name: self._as_function(name, tool) for name, tool in self.tools.items()}
+
+    def _as_function(self, name: str, tool: Tool) -> Tool:
+        try:
+            signature = inspect.signature(tool)
+        except (TypeError, ValueError):
+            signature = None
+
+        @functools.wraps(tool)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if args:
+                if signature is None:
+                    raise TypeError(f"{name}: у инструмента нет сигнатуры — "
+                                    f"передавайте аргументы по имени")
+                kwargs = dict(signature.bind_partial(*args, **kwargs).arguments)
+            return self.call(name, kwargs)
+
+        return wrapper
