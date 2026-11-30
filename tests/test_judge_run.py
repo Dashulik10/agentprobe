@@ -58,6 +58,18 @@ class SelfJudgingTest(unittest.TestCase):
         self.assertEqual(sum(r["y_gold"] for r in t), 10)
 
 
+class FrozenEvalSetTest(unittest.TestCase):
+
+    def test_выборка_заморожена_до_пополнения_эталона(self):
+        from agentprobe.judge.assign import frozen_keys
+
+        keys = frozen_keys()
+        self.assertEqual(len(keys), 451)
+        self.assertEqual(sum(g == "silent_tool_degradation" for g in keys.values()), 102)
+        # travel и очередь 3 попали в эталон после заморозки — в выборке их нет.
+        self.assertFalse([k for k in keys if "travel" in k or "_v3" in k])
+
+
 class FakeProvider:
     label = "fake"
 

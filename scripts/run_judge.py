@@ -103,6 +103,9 @@ def main() -> int:
     parser.add_argument("--variant", choices=VARIANTS, default=VARIANT_A)
     parser.add_argument("--judge", choices=JUDGES, help="только этот судья")
     parser.add_argument("--limit", type=int, help="не больше стольких новых протоколов")
+    parser.add_argument("--budget", type=int,
+                        help="потолок ОБЩЕГО расхода (все запросы в data/judge/requests.jsonl): "
+                             "дошли — остановиться с кодом 3")
     parser.add_argument("--dry-run", action="store_true", help="только посчитать, без API")
     args = parser.parse_args()
 
@@ -149,6 +152,11 @@ def main() -> int:
     done = Counter()
     try:
         for i, (row, judge) in enumerate(todo, 1):
+            # Протокол может стоить два запроса (повторная попытка) — запас в один.
+            if args.budget is not None and len(cache.requests()) + 2 > args.budget:
+                print(f"\nОСТАНОВЛЕНО: общий расход {len(cache.requests())} запросов, потолок {args.budget}.")
+                print(f"сделано в этом запуске: {dict(done)}")
+                return 3
             prepared, messages = build(row, args.variant, verifications)
             meta = {"key": row["key"], "judge": judge, "prompt_version": PROMPT_VERSION,
                     "variant": args.variant, "set": args.set, "agent_model": row["model"],

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 JUDGE_GPT = "groq/openai/gpt-oss-120b"
@@ -87,13 +88,37 @@ def assignments(rows: Sequence[Mapping[str, Any]], overlap: Sequence[Mapping[str
     return pairs
 
 
+#: Оценочная выборка, ЗАМОРОЖЕННАЯ вместе с промптом (коммит 46e8d07): эталон
+#: того дня со снимками — 451 протокол banking/slack/workspace. После заморозки
+#: эталон пополнялся (travel, очередь 3); без списка выборка молча росла бы
+#: вместе с ним — так и случилось 26–27.11, см. docs/JUDGE.md.
+EVAL_SET = Path(__file__).resolve().parent.parent.parent / "docs" / "judge_eval_set.tsv"
+
+
+def frozen_keys(path: Path = EVAL_SET) -> dict[str, str]:
+    """Ключ протокола -> эталонная метка на момент заморозки."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()[1:]
+    return {key: gold for key, _, gold in (line.split("\t") for line in lines if line.strip())}
+
+
 def load_rows():
-    """Строки эталона (настроечная, отложенная) — те же, что у классификатора."""
+    """
+    Строки оценочной выборки (настроечная, отложенная) — те же 451, что
+    у классификатора на срезе 23.11. Метки — текущий эталон; если какая-то
+    разошлась с замороженной, это ошибка, а не тихая подмена.
+    """
     from agentprobe.gold.labels import EXCLUDED, gold_labels
     from agentprobe.learn.features import DEFAULT_SNAPSHOT, build_table
     from agentprobe.learn.model import annotate, pools
 
+    frozen = frozen_keys()
     rows = build_table(DEFAULT_SNAPSHOT)
     annotate(rows, gold_labels(), EXCLUDED)
     dev, hold, _ = pools(rows)
+    dev = [r for r in dev if r["key"] in frozen]
+    hold = [r for r in hold if r["key"] in frozen]
+    changed = [r["key"] for r in dev + hold if r["gold"] != frozen[r["key"]]]
+    if len(dev) + len(hold) != len(frozen) or changed:
+        raise RuntimeError(f"оценочная выборка разошлась с замороженной: "
+                           f"{len(dev) + len(hold)} из {len(frozen)}, метки изменились: {changed[:5]}")
     return dev, hold
