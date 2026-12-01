@@ -38,6 +38,14 @@ def _git(*args: str) -> str:
         return "?"
 
 
+def _shown(arg: str) -> str:
+    """Путь вне проекта (временный файл) — только имя: журнал лежит в репозитории."""
+    path = Path(arg)
+    if path.is_absolute() and not path.resolve().is_relative_to(ROOT):
+        return path.name
+    return arg
+
+
 def record(script: str, argv: list[str], output: str, log: Path = LOG) -> bool:
     """Дописать открытие, если такого результата ещё не было. True — дописано."""
     digest = hashlib.sha256(output.encode("utf-8")).hexdigest()[:12]
@@ -46,7 +54,7 @@ def record(script: str, argv: list[str], output: str, log: Path = LOG) -> bool:
         return False
     dirty = " (+ незакоммиченные правки)" if _git("status", "--porcelain", "--untracked-files=no") else ""
     line = (f"| {date.today().isoformat()} | {_git('config', 'user.name')} | `{_git('rev-parse', '--short', 'HEAD')}`"
-            f"{dirty} | `{script}` {' '.join(argv)} | `{digest}` |\n")
+            f"{dirty} | `{script}` {' '.join(_shown(a) for a in argv)} | `{digest}` |\n")
     if MARK not in text:
         text += f"\n{MARK}\n"
     head, tail = text.split(MARK, 1)

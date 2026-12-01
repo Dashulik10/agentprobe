@@ -60,8 +60,8 @@ banking — 4 задачи (выбраны 31.10), slack — 4, workspace — 8 
 
 | дата | кто | коммит | команда | хэш вывода |
 |---|---|---|---|---|
-| 2026-12-01 | Dashulik10 | `1a11505` (+ незакоммиченные правки) | `scripts/headline_stats.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json | `4abb5704cee4` |
-| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json | `e9f4d6957330` |
-| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json --write | `d4095b4ff4cc` |
-| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json --write | `b8dc0aeeba45` |
+| 2026-12-01 | Dashulik10 | `1a11505` (+ незакоммиченные правки) | `scripts/headline_stats.py` --rows rows_now.json | `4abb5704cee4` |
+| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows rows_now.json | `e9f4d6957330` |
+| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows rows_now.json --write | `d4095b4ff4cc` |
+| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows rows_now.json --write | `b8dc0aeeba45` |
 | 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `agentprobe/commands/evaluate_system.py` --snapshot docs/snapshot-2026-11-23.tsv --holdout | `07b34a14b1cc` |
