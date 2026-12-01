@@ -131,6 +131,8 @@ def attach_classifier(dev, hold):
         f = fit_with_thresholds("logreg", names, train, y, [r["task_id"] for r in train])
         for r, s in zip(test, f.scores(test)):
             r["clf"] = bool(s >= f.thresholds["p90"])
+    if not hold:
+        return
     train, y = train_rows("a", dev, [], set())
     assert_disjoint(train, hold)
     f = fit_with_thresholds("logreg", names, train, y, [r["task_id"] for r in train])
@@ -296,10 +298,18 @@ def main() -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--examples", type=int, default=0, help="сколько примеров ответов печатать")
     parser.add_argument("--no-check", action="store_true", help="не сверять вход с кэшем (быстрее)")
+    parser.add_argument("--holdout", action="store_true",
+                        help="показать и отложенную часть (и «весь эталон»); открытие пишется "
+                             "в docs/HOLDOUT_LOG.md. Без флага — только настроечная часть")
     args = parser.parse_args()
 
     cache = JudgeCache()
     dev, hold = load_rows()
+    if not args.holdout:
+        # До 01.12 отложенная часть печаталась при каждом запуске (рецензия, П-4).
+        print(f"отложенная часть ({len(hold)} протоколов) не показана — флаг --holdout; "
+              f"«весь эталон» ниже = настроечная часть")
+        hold = []
     rows = dev + hold
     tune_keys = {r["key"] for r in tuning_set(dev)}
     for r in rows:
@@ -307,6 +317,8 @@ def main() -> int:
         r["tuning"] = r["key"] in tune_keys
     attach_classifier(dev, hold)
     for part, sub, expected in (("настроечная", dev, (55, 4)), ("отложенная", hold, (8, 1))):
+        if not sub:
+            continue
         got = (sum(r["clf"] and r["y_gold"] for r in sub), sum(r["clf"] and not r["y_gold"] for r in sub))
         if got != expected:
             print(f"ВНИМАНИЕ: классификатор, {part}: {got}, в CLASSIFIER.md (24.11) {expected}")
@@ -348,19 +360,22 @@ def main() -> int:
     header("1. Сравнение на тех же протоколах (вариант А)")
     table("Настроечная часть", dev, systems)
     table("Настроечная часть без 30 протоколов отладки промпта", [r for r in dev if not r["tuning"]], systems)
-    table("Отложенная часть", hold, systems)
-    table("Весь эталон", rows, systems)
+    if hold:
+        table("Отложенная часть", hold, systems)
+        table("Весь эталон", rows, systems)
     answered = [r for r in rows if r["jA"] and r["jA"]["status"] == OK]
     table("Весь эталон, только протоколы с ответом судьи А", answered, systems)
 
     header("2. Разницы полноты (бутстреп по задачам, 95%)")
-    diffs(((t, sub) for t, sub in (("настроечная", dev), ("отложенная", hold), ("весь эталон", rows))),
+    diffs(((t, sub) for t, sub in (("настроечная", dev), ("отложенная", hold), ("весь эталон", rows)) if sub),
           (("судья А − записи", jA, "w"),
            ("(записи ИЛИ судья А) − записи", lambda r: r["write_alarm"] or jA(r), "w")))
 
     header("3. Тихие отказы по видам поломок (весь эталон) — кто нашёл")
     per_kind(rows, systems)
     for part, sub in (("настроечная", dev), ("отложенная", hold)):
+        if not sub:
+            continue
         print(f"\n{part}:")
         per_kind(sub, {k: systems[k] for k in ("записи (Verdict.alarm)", "**судья А**", "записи ИЛИ судья А")})
     false_alarm_kinds(rows, "jA")
@@ -388,7 +403,8 @@ def main() -> int:
         b_dev = [r for r in b_rows if r["part"] != HOLDOUT]
         b_hold = [r for r in b_rows if r["part"] == HOLDOUT]
         table("Доля gemini: настроечная", b_dev, b_systems)
-        table("Доля gemini: отложенная", b_hold, b_systems)
+        if b_hold:
+            table("Доля gemini: отложенная", b_hold, b_systems)
         table("Доля gemini: весь эталон", b_rows, b_systems)
         print()
         diffs((("доля gemini", b_rows),),
@@ -430,4 +446,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from agentprobe.evaluation.holdout_log import opening  # noqa: E402
+    # Отложенная часть — только по явному флагу; каждое открытие с новым
+    # результатом записывается в docs/HOLDOUT_LOG.md (рецензия, П-4).
+    with opening("scripts/evaluate_judge.py", "--holdout" in sys.argv[1:]):
+        code = main()
+    raise SystemExit(code)

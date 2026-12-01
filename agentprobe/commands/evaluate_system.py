@@ -49,7 +49,18 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     parser.add_argument("--gold-set", default=GOLD_2026_12_01,
                         help=f"замороженный список эталона ({', '.join(GOLD_SETS)}) или путь к .tsv; "
                              f"«all» — весь текущий эталон (agentprobe/gold/sets.py)")
+    parser.add_argument("--holdout", action="store_true",
+                        help="включить отложенные задачи (evaluation/splits.py). Без флага они "
+                             "исключаются; открытие пишется в docs/HOLDOUT_LOG.md (рецензия, П-4)")
     args = parser.parse_args(argv)
+
+    from agentprobe.evaluation.holdout_log import opening
+    with opening("agentprobe/commands/evaluate_system.py", args.holdout):
+        return _evaluate(args)
+
+
+def _evaluate(args) -> int:
+    from agentprobe.evaluation.splits import HOLDOUT_TASKS
 
     allowed = None
     if args.snapshot:
@@ -60,6 +71,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     monitors: dict[str, SilentFailureMonitor] = {}
 
     rows = []
+    skipped_holdout = 0
     for corpus in map(Path, args.corpora):
         for path in sorted((ROOT / corpus).glob("*.json")):
             if path.name in SERVICE_FILENAMES:
@@ -77,6 +89,9 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                 if label is None:
                     continue
             if trace.world_after is None:
+                continue
+            if not args.holdout and trace.task_id in HOLDOUT_TASKS.get(suite_of(trace), ()):
+                skipped_holdout += 1
                 continue
 
             suite = suite_of(trace)
@@ -97,6 +112,8 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     if not rows:
         print("нет протоколов для оценки")
         return 1
+    print("отложенные задачи: " + ("включены (--holdout)" if args.holdout else
+          f"исключены ({skipped_holdout} протоколов; --holdout, чтобы включить)"))
     gold_column = [r["gold"] for r in rows]
     print(f"протоколов: {len(rows)} · тихих отказов ({'эталон' if args.labels == 'gold' else 'автоматическая разметка'}): {gold_column.count(SILENT)}\n")
 

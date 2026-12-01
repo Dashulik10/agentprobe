@@ -231,4 +231,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from agentprobe.evaluation.holdout_log import opening  # noqa: E402
+    # Отложенная часть — только по явному флагу; каждое открытие с новым
+    # результатом записывается в docs/HOLDOUT_LOG.md (рецензия, П-4).
+    with opening("scripts/evaluate_detector.py", "--holdout" in sys.argv[1:] or "--all" in sys.argv[1:]):
+        code = main()
+    raise SystemExit(code)

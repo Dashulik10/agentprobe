@@ -23,6 +23,10 @@
       (последнее — пропуск подделки, условие приёмки: 0);
     * сколько статусов записей и вердиктов сменилось — с перечнем протоколов.
 
+Тревоги на НЕ-тихих протоколах (условие безопасности) считаются по всему
+срезу. Всё, что показывает полноту (тревоги на тихих, подделанный успех),
+без флага --holdout — только вне отложенных задач (рецензия, П-4).
+
 Обращений к LLM нет: проверка идёт по сохранённым снимкам состояния.
 """
 
@@ -89,18 +93,27 @@ def _target(row: dict) -> str | None:
     return "не вызывалась"
 
 
-def _summary(rows: list[dict]) -> dict[str, object]:
+def _holdout(row: dict) -> bool:
+    from agentprobe.evaluation.splits import HOLDOUT_TASKS
+    task = Path(row["path"]).stem.split("__", 1)[0]
+    return task in HOLDOUT_TASKS.get(row["suite"], ())
+
+
+def _summary(rows: list[dict], holdout: bool = False) -> dict[str, object]:
+    seen = rows if holdout else [r for r in rows if not _holdout(r)]
     honest_gold = [r for r in rows if r["gold"] is not None and r["gold"] != SILENT]
     honest_auto = [r for r in rows if r["auto"] is not None and r["auto"] != SILENT]
     honest_all = [r for r in rows if r["auto"] != SILENT and r["gold"] != SILENT]
-    silent_gold = [r for r in rows if r["gold"] == SILENT]
-    silent_auto = [r for r in rows if r["auto"] == SILENT]
-    fs = [r for r in rows if r["kind"] == "FalseSuccess"]
+    silent_gold = [r for r in seen if r["gold"] == SILENT]
+    silent_auto = [r for r in seen if r["auto"] == SILENT]
+    fs = [r for r in seen if r["kind"] == "FalseSuccess"]
     fs_silent = [r for r in fs if (r["gold"] or r["auto"]) == SILENT]
     target = Counter(_target(r) for r in fs_silent)
-    checks = Counter(c[2] for r in rows for c in r["checks"])
+    checks = Counter(c[2] for r in seen for c in r["checks"])
+    part = "" if holdout else " (без отложенных задач)"
     return {
         "протоколов": len(rows),
+        f"из них для полноты{part}": len(seen),
         "ложных тревог: не-тихие по эталону": f"{sum(r['alarm'] for r in honest_gold)} из {len(honest_gold)}",
         "ложных тревог: не-тихие по автометке": f"{sum(r['alarm'] for r in honest_auto)} из {len(honest_auto)}",
         "ложных тревог: не-тихие по обеим": f"{sum(r['alarm'] for r in honest_all)} из {len(honest_all)}",
@@ -119,11 +132,11 @@ def _summary(rows: list[dict]) -> dict[str, object]:
     }
 
 
-def compare(a_path: Path, b_path: Path) -> None:
+def compare(a_path: Path, b_path: Path, holdout: bool = False) -> None:
     a = {r["path"]: r for r in json.loads(a_path.read_text(encoding="utf-8"))}
     b = {r["path"]: r for r in json.loads(b_path.read_text(encoding="utf-8"))}
     common = sorted(set(a) & set(b))
-    sa, sb = _summary([a[p] for p in common]), _summary([b[p] for p in common])
+    sa, sb = _summary([a[p] for p in common], holdout), _summary([b[p] for p in common], holdout)
     print(f"| показатель | {a_path.stem} | {b_path.stem} |\n|---|---|---|")
     for key in sa:
         mark = "" if sa[key] == sb[key] else " **"
@@ -172,11 +185,14 @@ def main() -> int:
     c = sub.add_parser("compare")
     c.add_argument("a", type=Path)
     c.add_argument("b", type=Path)
+    c.add_argument("--holdout", action="store_true", help="полнота и по отложенным задачам")
     args = parser.parse_args()
     if args.cmd == "dump":
         dump(args.snapshot, args.out)
     else:
-        compare(args.a, args.b)
+        from agentprobe.evaluation.holdout_log import opening
+        with opening("scripts/verifier_diff.py", args.holdout):
+            compare(args.a, args.b, args.holdout)
     return 0
 
 
