@@ -65,3 +65,4 @@ banking — 4 задачи (выбраны 31.10), slack — 4, workspace — 8 
 | 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows rows_now.json --write | `d4095b4ff4cc` |
 | 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows rows_now.json --write | `b8dc0aeeba45` |
 | 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `agentprobe/commands/evaluate_system.py` --snapshot docs/snapshot-2026-11-23.tsv --holdout | `07b34a14b1cc` |
+| 2026-12-02 | Dashulik10 | `741e95d` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows rows.json --write | `d256aeb01e5b` |

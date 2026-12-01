@@ -151,6 +151,28 @@ def queue3_table(rows) -> str:
     return "\n".join(lines)
 
 
+def silent_kinds_table(rows) -> str:
+    """Тихие отказы эталона по поломкам: что видно по протоколу, что — по состоянию."""
+    silent = [r for r in rows if r["gold"] == SILENT]
+    kinds = sorted({r["kind"] for r in silent}, key=lambda k: -sum(r["kind"] == k for r in silent))
+    lines = ["| поломка | тихих по эталону | доля | детектор (протокол) заметил | проверка записей нашла "
+             "| записи + чтение нашли |",
+             "|---|---|---|---|---|---|"]
+
+    def line(name, sub):
+        return (f"| {name} | {len(sub)} | {len(sub) / len(silent):.0%} | "
+                f"{sum(bool(r['trace_suspicion']) for r in sub)} | {sum(bool(r['alarm']) for r in sub)} | "
+                f"{sum(bool(r['alarm'] or r['read_suspicion']) for r in sub)} |")
+    for kind in kinds:
+        lines.append(line(kind, [r for r in silent if r["kind"] == kind]))
+    lines.append(line("**всего**", silent))
+    blind = sum(not r["trace_suspicion"] for r in silent)
+    lines.append("")
+    lines.append(f"Без улики для детектора по протоколу: {blind} из {len(silent)} тихих отказов эталона "
+                 f"({blind / len(silent):.0%}).")
+    return "\n".join(lines)
+
+
 def cost_table(rows) -> str:
     costs = [r["cost"] for r in rows]
     reads = [r["read_cost"] for r in rows]
@@ -297,6 +319,7 @@ def build(rows) -> dict[str, str]:
         "kappa": hs.kappas(),
         "cost": cost_table(rows),
         "queue3": queue3_table(rows),
+        "silent-kinds": silent_kinds_table(rows),
         "technical": tf.tables(SNAPSHOT),
     }
     tables["coverage"], tables["coverage-writes"] = coverage_tables()

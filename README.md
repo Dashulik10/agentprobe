@@ -113,7 +113,7 @@ agentprobe inspect data/corpus_slack_gpt/*.json --only alarm
 .venv/bin/python scripts/train_classifier.py                # классификатор, docs/CLASSIFIER.md (эталон 23.11)
 .venv/bin/python scripts/evaluate_judge.py                  # LLM-судья по кэшу ответов, docs/JUDGE.md
 .venv/bin/python scripts/technical_failures.py              # исход «агент не договорил»
-.venv/bin/python -m unittest                                # 364 тестов, ~4 мин
+.venv/bin/python -m unittest                                # 364 теста, ~4 мин
 ```
 
 Отложенная часть показывается только с `--holdout`; каждое такое открытие
