@@ -4,7 +4,8 @@
 к API (по кэшу ответов `data/judge/`):
 
 ```
-.venv/bin/python scripts/evaluate_judge.py --examples 6
+.venv/bin/python scripts/evaluate_judge.py --examples 6              # настроечная часть
+.venv/bin/python scripts/evaluate_judge.py --examples 6 --holdout    # все таблицы ниже (пишется в docs/HOLDOUT_LOG.md)
 ```
 
 Запросы к моделям — `scripts/run_judge.py` (продолжает с места, повторно

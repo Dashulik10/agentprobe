@@ -38,6 +38,7 @@ banking — 4 задачи (выбраны 31.10), slack — 4, workspace — 8 
 | 8 | 02.11–01.12 | Дарья | весь эталон без разбиения | `scripts/evaluate_system.py` (до 01.12 не делил на части): сводки SUMMARY (banking 02.11, slack/workspace 18.11, 1090 протоколов 01.12); приёмка правила «след сущности» 24.11 — ложные тревоги по всему срезу (1241) | приёмка правил по условию «0 ложных тревог» на всём срезе |
 | 9 | 01.12 | Дарья (работа по рецензии) | приёмка исправлений проверяющего (П-1, П-6) по всему срезу | `scripts/verifier_diff.py`: ложные тревоги на не-тихих — по всему срезу (условие приёмки), тревоги на тихих — тоже по всему срезу (те же 134/324, что уже были в SUMMARY) | отвергнут вариант «единственный кандидат»: 10 ложных тревог, из них 2 — в отложенной задаче `workspace.user_task_18`. Решение принято по условию безопасности (ложные тревоги), не по полноте |
 | 10 | 01.12 | Дарья (работа по рецензии) | отчётные цифры по всему эталону: знаменатели ложных тревог, полнота с поправкой на отбор, κ | `scripts/headline_stats.py` (запись в автоматической части) | — (цифры для текста; правила и пороги не менялись) |
+| 11 | 01.12 | Дарья (работа по рецензии) | все таблицы SUMMARY; сверка `evaluate_system.py --holdout` с ними | `scripts/summary_tables.py`, `evaluate_system.py --holdout` (строки в автоматической части; несколько строк `summary_tables` — отладка вставки по маркерам, цифры одни и те же) | — (отчётные цифры; правила и пороги не менялись) |
 
 Пункты 3 и 8 — не «открытия по флагу», но отложенные протоколы в них были
 видны: в п. 3 отложенная часть slack/workspace ещё не была объявлена, в п. 8
@@ -60,3 +61,7 @@ banking — 4 задачи (выбраны 31.10), slack — 4, workspace — 8 
 | дата | кто | коммит | команда | хэш вывода |
 |---|---|---|---|---|
 | 2026-12-01 | Dashulik10 | `1a11505` (+ незакоммиченные правки) | `scripts/headline_stats.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json | `4abb5704cee4` |
+| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json | `e9f4d6957330` |
+| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json --write | `d4095b4ff4cc` |
+| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `scripts/summary_tables.py` --rows /tmp/claude-1000/-home-daria--claude-spares-spare-G3cT93/4ab8434a-2f99-4912-857a-188ff3336d56/scratchpad/rows_now.json --write | `b8dc0aeeba45` |
+| 2026-12-01 | Dashulik10 | `dc4fd81` (+ незакоммиченные правки) | `agentprobe/commands/evaluate_system.py` --snapshot docs/snapshot-2026-11-23.tsv --holdout | `07b34a14b1cc` |
