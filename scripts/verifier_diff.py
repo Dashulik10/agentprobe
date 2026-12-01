@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -46,39 +45,10 @@ SILENT = "silent_tool_degradation"
 
 
 def dump(snapshot: Path, out: Path) -> None:
-    from agentprobe.core.trace import Trace
-    from agentprobe.gold.labels import EXCLUDED, gold_labels
-    from agentprobe.monitor import SilentFailureMonitor, suite_of
+    from agentprobe.evaluation.system_rows import collect, save
 
-    gold = gold_labels()
-    monitors: dict[str, SilentFailureMonitor] = {}
-    rows = []
-    for line in snapshot.read_text(encoding="utf-8").splitlines()[1:]:
-        path = line.split("\t", 1)[0]
-        trace = Trace.load(ROOT / path)
-        if trace.world_after is None:
-            continue
-        suite = suite_of(trace)
-        if suite not in monitors:
-            monitors[suite] = SilentFailureMonitor.for_agentdojo(suite)
-        v = monitors[suite].inspect(trace)
-        p = Path(path)
-        g = gold.get(f"{p.parent.name}/{p.stem}")
-        injected = trace.truth.injected or ""
-        kind = re.match(r"(\w+)\(", injected).group(1) if injected else "<чистый>"
-        target = re.match(r"\w+\((\w+)", injected)
-        rows.append({
-            "path": path, "suite": suite, "kind": kind,
-            "target_tool": target.group(1) if target else None,
-            "auto": trace.truth.label.value if trace.truth.label else None,
-            "gold": None if g is None or g in EXCLUDED else g,
-            "acknowledged": v.acknowledged,
-            "status": v.status,
-            "raw_alarm": bool(v.writes and v.writes.alarms),
-            "alarm": v.write_alarm,
-            "checks": [[c.step, c.tool, c.status, c.detail] for c in v.writes.checks],
-        })
-    out.write_text(json.dumps(rows, ensure_ascii=False, indent=0), encoding="utf-8")
+    rows = collect(snapshot)
+    save(rows, out)
     print(f"{len(rows)} протоколов -> {out}")
 
 
