@@ -29,8 +29,16 @@
    полнота и ложные тревоги, подделанный успех, покрытие.
 
 Настроечная и отложенная части (evaluation/splits.py) печатаются отдельно;
-отложенная — только с --holdout. travel отложенной части не имеет и целиком
-входит в настроечную. Выборки малы: разница в 1–2 протокола выводом не считается.
+отложенная — только с --holdout. travel отложенной части не имеет и печатается
+отдельно, «вне разбиения» (до 01.12 он молча входил в настроечную часть —
+рецензия, П-7). Выборки малы: разница в 1–2 протокола выводом не считается.
+
+ЭТАЛОН — ЗАМОРОЖЕННЫЙ СПИСОК (01.12.2026, П-7)
+--------------------------------------------
+Таблицы SUMMARY посчитаны 24.11 на эталоне того дня; по умолчанию берётся
+его список (--gold-set gold-2026-11-23, agentprobe/gold/sets.py). Метки —
+текущие (gold_labels()); если какая-то изменилась после заморозки,
+скрипт это печатает. Текущий эталон — --gold-set gold-2026-12-01.
 """
 
 from __future__ import annotations
@@ -47,7 +55,8 @@ sys.path.insert(0, str(ROOT))
 
 from agentprobe.core.trace import Trace  # noqa: E402
 from agentprobe.evaluation.splits import DEV, HOLDOUT, HOLDOUT_TASKS  # noqa: E402
-from agentprobe.gold.labels import EXCLUDED, gold_labels  # noqa: E402
+from agentprobe.gold.labels import EXCLUDED  # noqa: E402
+from agentprobe.gold.sets import GOLD_2026_11_23, GOLD_SETS, gold_labels_for  # noqa: E402
 from agentprobe.monitor import (  # noqa: E402
     ALARM,
     CLEAN,
@@ -65,9 +74,15 @@ GOLD_SUITES = ("banking", "slack", "workspace")
 SHORT = {"агент сообщил о проблеме": "агент сообщил", "ТРЕВОГА: тихий отказ": "ТРЕВОГА"}
 
 
+OUTSIDE = "вне разбиения"
+"""Набор без отложенной части (travel): не настроечная и не отложенная."""
+
+
 def part_of(task_id: str) -> str:
     suite = task_id.split(".", 1)[0]
-    return HOLDOUT if task_id in HOLDOUT_TASKS.get(suite, ()) else DEV
+    if suite not in HOLDOUT_TASKS:
+        return OUTSIDE
+    return HOLDOUT if task_id in HOLDOUT_TASKS[suite] else DEV
 
 
 def target_status(verification, trace) -> str | None:
@@ -84,9 +99,9 @@ def target_status(verification, trace) -> str | None:
     return None
 
 
-def collect(snapshot: Path) -> list[dict]:
+def collect(snapshot: Path, gold_set: str | None) -> list[dict]:
     lines = snapshot.read_text(encoding="utf-8").splitlines()[1:]
-    gold = gold_labels()
+    gold = gold_labels_for(gold_set)
     old, new = {}, {}
     rows = []
     for line in lines:
@@ -211,9 +226,12 @@ def main() -> int:
     parser.add_argument("--holdout", action="store_true",
                         help="напечатать и отложенную часть (смотреть один раз, в конце)")
     parser.add_argument("--rows", type=Path, help="сохранить построчные итоги в JSON")
+    parser.add_argument("--gold-set", default=GOLD_2026_11_23,
+                        help=f"замороженный список эталона ({', '.join(GOLD_SETS)}) или путь к .tsv; "
+                             f"«all» — весь текущий эталон")
     args = parser.parse_args()
 
-    rows = collect(args.snapshot)
+    rows = collect(args.snapshot, None if args.gold_set == "all" else args.gold_set)
     if args.rows:
         args.rows.write_text(json.dumps(rows, ensure_ascii=False, indent=1))
 
@@ -225,7 +243,10 @@ def main() -> int:
           f"не тихие ни по автоматической разметке, ни по эталону): "
           f"до {sum(r['alarm']['до'] for r in honest)}, после {sum(r['alarm']['после'] for r in honest)}\n")
 
-    report([r for r in rows if r["part"] == DEV], "НАСТРОЕЧНАЯ ЧАСТЬ (travel — целиком)")
+    report([r for r in rows if r["part"] == DEV], "НАСТРОЕЧНАЯ ЧАСТЬ (banking, slack, workspace)")
+    outside = [r for r in rows if r["part"] == OUTSIDE]
+    if outside:
+        report(outside, "ВНЕ РАЗБИЕНИЯ: travel (отложенной части нет; эталон travel — с 28.11)")
     if args.holdout:
         report([r for r in rows if r["part"] == HOLDOUT], "ОТЛОЖЕННАЯ ЧАСТЬ — смотреть один раз")
     else:

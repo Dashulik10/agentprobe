@@ -21,6 +21,15 @@
                признак, и на автоматических метках он выучивается как закон.
 
 Ни одного обращения к LLM: признаки — из протокола и проверок состояния.
+
+ЭТАЛОН — ЗАМОРОЖЕННЫЙ СПИСОК (01.12.2026, рецензия П-7)
+-----------------------------------------------------
+CLASSIFIER.md посчитан на эталоне 23.11 (451 протокол со снимками). После
+пополнения эталона 28.11 скрипт брал новый эталон и останавливался на сверке
+базовых линий. Теперь по умолчанию — список того дня (--gold-set
+gold-2026-11-23, agentprobe/gold/sets.py); метки — текущие, gold_labels().
+Сверка базовых линий делается только для этого списка: для другого
+ожидаемых цифр нет.
 """
 
 from __future__ import annotations
@@ -38,7 +47,8 @@ sys.path.insert(0, str(ROOT))
 from sklearn.inspection import permutation_importance  # noqa: E402
 from sklearn.metrics import average_precision_score  # noqa: E402
 
-from agentprobe.gold.labels import EXCLUDED, gold_labels  # noqa: E402
+from agentprobe.gold.labels import EXCLUDED  # noqa: E402
+from agentprobe.gold.sets import GOLD_2026_11_23, GOLD_SETS, gold_labels_for  # noqa: E402
 from agentprobe.learn.features import (  # noqa: E402
     ACK, DEFAULT_SNAPSHOT, FEATURES, build_table, cache_path, feature_set)
 from agentprobe.learn.model import (  # noqa: E402
@@ -77,9 +87,9 @@ BASELINES = {
 # Данные
 # ----------------------------------------------------------------------
 
-def load(snapshot: Path, refresh: bool):
+def load(snapshot: Path, refresh: bool, gold_set: str | None = GOLD_2026_11_23):
     rows = build_table(snapshot, refresh=refresh)
-    annotate(rows, gold_labels(), EXCLUDED)
+    annotate(rows, gold_labels_for(gold_set), EXCLUDED)
     return rows
 
 
@@ -256,14 +266,18 @@ def main() -> int:
     parser.add_argument("--holdout", action="store_true",
                         help="итоговая оценка на отложенной части (один раз, в конце)")
     parser.add_argument("--quick", action="store_true", help="без обобщения и важностей")
+    parser.add_argument("--gold-set", default=GOLD_2026_11_23,
+                        help=f"замороженный список эталона ({', '.join(GOLD_SETS)}) или путь к .tsv")
     args = parser.parse_args()
 
-    rows = load(args.snapshot, args.refresh)
+    rows = load(args.snapshot, args.refresh, args.gold_set)
     dev, hold, auto_pool = pools(rows)
     gold_rows = dev + hold
     print(f"таблица признаков: {cache_path(args.snapshot).relative_to(ROOT)} · протоколов {len(rows)} · "
           f"признаков {len(FEATURES)}")
-    if not check_baselines(gold_rows):
+    if args.gold_set != GOLD_2026_11_23:
+        print(f"\nсверка базовых линий пропущена: ожидаемые цифры есть только для {GOLD_2026_11_23}")
+    elif not check_baselines(gold_rows):
         print("\nБазовые линии не совпали с evaluate_system.py — сначала разобраться.")
         return 1
 

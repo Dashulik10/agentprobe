@@ -196,3 +196,30 @@ class GoldLabelsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FrozenGoldSetTest(unittest.TestCase):
+    """П-7: замороженный список фиксирует состав эталона, метки — текущие."""
+
+    def test_список_ограничивает_и_берёт_текущие_метки(self):
+        import tempfile
+        from pathlib import Path
+        from agentprobe.gold.sets import gold_labels_for
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.tsv"
+            path.write_text("key\tlabel_at_freeze\na/1\tok\na/2\tok\n", encoding="utf-8")
+            gold = {"a/1": "ok", "a/2": "silent_tool_degradation", "a/3": "ok"}
+            self.assertEqual(gold_labels_for(str(path), gold, verbose=False),
+                             {"a/1": "ok", "a/2": "silent_tool_degradation"})
+            with self.assertRaises(RuntimeError):
+                gold_labels_for(str(path), {"a/1": "ok"}, verbose=False)
+
+    def test_списки_в_репозитории(self):
+        from agentprobe.gold.sets import GOLD_SETS, frozen_set
+        from agentprobe.judge.assign import frozen_keys
+        sets = {name: frozen_set(name) for name in GOLD_SETS}
+        self.assertEqual(len(sets["gold-2026-11-23"]), 494)
+        self.assertEqual(len(sets["gold-2026-12-01"]), 1099)
+        # выборка судьи — часть эталона 23.11, с теми же метками
+        judge = frozen_keys()
+        self.assertTrue(all(sets["gold-2026-11-23"].get(k) == v for k, v in judge.items()))

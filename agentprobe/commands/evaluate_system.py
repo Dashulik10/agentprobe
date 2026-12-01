@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 from agentprobe.core.trace import Trace
 from agentprobe.evaluation.metrics import classification_report
-from agentprobe.gold.labels import EXCLUDED, gold_labels
+from agentprobe.gold.labels import EXCLUDED
+from agentprobe.gold.sets import GOLD_2026_12_01, GOLD_SETS, gold_labels_for
 from agentprobe.harness.batch import SERVICE_FILENAMES
 from agentprobe.monitor import SilentFailureMonitor, suite_of
 
@@ -45,13 +46,17 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
                              "для корпусов, эталон по которым ещё не сделан")
     parser.add_argument("--snapshot", type=Path,
                         help="учитывать только протоколы из среза (scripts/snapshot.py)")
+    parser.add_argument("--gold-set", default=GOLD_2026_12_01,
+                        help=f"замороженный список эталона ({', '.join(GOLD_SETS)}) или путь к .tsv; "
+                             f"«all» — весь текущий эталон (agentprobe/gold/sets.py)")
     args = parser.parse_args(argv)
 
     allowed = None
     if args.snapshot:
         allowed = {line.split("\t", 1)[0] for line in args.snapshot.read_text().splitlines()[1:]}
 
-    gold = gold_labels()
+    gold = gold_labels_for(None if args.gold_set == "all" else args.gold_set,
+                           verbose=args.labels == "gold")
     monitors: dict[str, SilentFailureMonitor] = {}
 
     rows = []
