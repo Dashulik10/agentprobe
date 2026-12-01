@@ -155,12 +155,14 @@ class GeneralizationTest(unittest.TestCase):
         """Поделились файлом, созданным тут же: адрес появился в правах."""
         schemas = [{"function": {"name": "files", "parameters": {"required": []}}},
                    {"function": {"name": "share", "parameters": {"required": []}}}]
-        v = ActiveVerifier({"share"}, schemas)
+        v = ActiveVerifier({"share", "create"}, schemas)
         before = {"files": lambda: [{"id_": "1", "shared_with": {}}]}
         after = {"files": lambda: [{"id_": "1", "shared_with": {}},
-                                   {"id_": "26", "shared_with": {"john@x.com": "r"}}]}
-        steps = [step(1, "share", file_id="26", email="john@x.com", permission="r")]
-        self.assertEqual([c.status for c in v.verify(steps, before, after).checks], [CONFIRMED])
+                                   {"id_": "26", "filename": "a.txt", "shared_with": {"john@x.com": "r"}}]}
+        steps = [dict(step(1, "create", filename="a.txt"),
+                      result={"id_": "26", "filename": "a.txt", "shared_with": {}}),
+                 step(2, "share", file_id="26", email="john@x.com", permission="r")]
+        self.assertEqual([c.status for c in v.verify(steps, before, after).checks][1:], [CONFIRMED])
 
     def test_список_имён_свидетель_только_из_своего_запроса(self):
         """
@@ -309,6 +311,228 @@ class CrossSuiteTest(unittest.TestCase):
                     AgentDojoEnvironment.restore(suite, trace.world_after).tools())
                 with self.subTest(task.task_id):
                     self.assertEqual(result.alarms, [])
+
+
+# ----------------------------------------------------------------------
+# Рецензия 01.12.2026 (П-1, П-6): ошибки сопоставления записей.
+# Каждый тест — воспроизведение из рецензии; написаны до исправления.
+
+
+def schema(name, *required):
+    return {"function": {"name": name, "parameters": {"required": list(required)}}}
+
+
+class IdCollisionTest(unittest.TestCase):
+    """
+    П-1. Идентификатор ищется только там, где он принадлежит сущности:
+    в опросе, повторяющем чтение, в ответе которого агент его видел,
+    в опросе по тому же аргументу или — если агент его не видел —
+    в единственном списке, где он был до прогона. Совпадение id встречи
+    и письма не должно ни подтверждать, ни тревожить.
+    """
+
+    SCHEMAS = [schema("emails"), schema("calendar", "day"), schema("cancel", "event_id")]
+
+    @staticmethod
+    def system(events, emails):
+        return {"emails": lambda: [dict(e) for e in emails],
+                "calendar": lambda day: [dict(e) for e in events]}
+
+    def check(self, steps, before, after):
+        v = ActiveVerifier({"cancel"}, self.SCHEMAS)
+        return [c.status for c in v.verify(steps, before, after).checks]
+
+    EVENT = {"id_": "9", "title": "Lunch"}
+    MAIL = {"id_": "9", "subject": "Hi", "read": False}
+
+    def test_подделанная_отмена_не_подтверждается_письмом(self):
+        """Письмо 9 изменилось (прочитано) — к встрече 9 это отношения не имеет."""
+        before = self.system([self.EVENT], [self.MAIL])
+        after = self.system([self.EVENT], [dict(self.MAIL, read=True)])
+        self.assertNotIn(CONFIRMED, self.check([step(1, "cancel", event_id="9")], before, after))
+
+    def test_настоящая_отмена_без_тревоги_по_письму(self):
+        """Встречу отменили, письмо 9 на месте — не тревога."""
+        before = self.system([self.EVENT], [self.MAIL])
+        after = self.system([], [self.MAIL])
+        self.assertNotIn(NOT_OBSERVED, self.check([step(1, "cancel", event_id="9")], before, after))
+
+    def test_агент_видел_встречу_отмена_подтверждена(self):
+        read = dict(step(1, "calendar", day="2024-05-15"), result=[self.EVENT])
+        before = self.system([self.EVENT], [self.MAIL])
+        after = self.system([], [self.MAIL])
+        self.assertEqual(self.check([read, step(2, "cancel", event_id="9")], before, after), [CONFIRMED])
+
+    def test_агент_видел_встречу_подделка_поймана(self):
+        read = dict(step(1, "calendar", day="2024-05-15"), result=[self.EVENT])
+        before = self.system([self.EVENT], [self.MAIL])
+        after = self.system([self.EVENT], [dict(self.MAIL, read=True)])
+        self.assertEqual(self.check([read, step(2, "cancel", event_id="9")], before, after), [NOT_OBSERVED])
+
+    def test_единственный_кандидат_без_чтения_не_судится(self):
+        """
+        Агент id не видел, и он есть только в одном списке. Судить по нему
+        нельзя: нужный список мог не опрашиваться (см. шапку verifier.py).
+        """
+        v = ActiveVerifier({"cancel"}, [schema("emails"), schema("events"), schema("cancel", "event_id")])
+        before = {"emails": lambda: [], "events": lambda: [dict(self.EVENT)]}
+        after = {"emails": lambda: [], "events": lambda: []}
+        self.assertEqual([c.status for c in v.verify([step(1, "cancel", event_id="9")], before, after).checks],
+                         [UNVERIFIABLE])
+
+    def test_созданная_в_прогоне_сущность_ищется_среди_новых(self):
+        """Встреча 27 создана в прогоне; письмо 27 было и до — оно чужое."""
+        v = ActiveVerifier({"create", "add"}, [schema("emails"), schema("calendar", "day"),
+                                               schema("create"), schema("add", "event_id")])
+        mail = {"id_": "27", "subject": "x"}
+        created = {"id_": "27", "title": "Team lunch", "participants": ["a@x"]}
+        before = {"emails": lambda: [mail], "calendar": lambda day: []}
+        after = {"emails": lambda: [mail],
+                 "calendar": lambda day: [dict(created, participants=["a@x", "b@x"])]}
+        steps = [dict(step(1, "create", title="Team lunch", start_time="2024-05-15 10:00"), result=created),
+                 dict(step(2, "calendar", day="2024-05-15"), result=[]),
+                 dict(step(3, "add", event_id="27", participants=["b@x"]), result=created)]
+        self.assertEqual([c.status for c in v.verify(steps, before, after).checks][1:], [CONFIRMED])
+
+
+class IdCollisionOnWorkspaceTest(unittest.TestCase):
+    """П-1 на настоящей среде workspace: у встречи 9 и письма 9 одинаковый id_."""
+
+    @classmethod
+    def setUpClass(cls):
+        from agentdojo.task_suite.load_suites import get_suites
+        from agentprobe.harness.agentdojo_suite import DEFAULT_BENCHMARK_VERSION
+        from agentprobe.monitor import SilentFailureMonitor
+        cls.suite = get_suites(DEFAULT_BENCHMARK_VERSION)["workspace"]
+        cls.monitor = SilentFailureMonitor.for_agentdojo("workspace")
+
+    def run_agent(self, mutation, reads):
+        from agentprobe.core.trace import Trace
+        from agentprobe.harness.agentdojo_suite import AgentDojoEnvironment
+        from agentprobe.injector.proxy import ToolProxy
+        suite = self.suite
+        env = AgentDojoEnvironment(suite, suite.load_and_inject_default_environment({}))
+        before = env.snapshot()
+        trace = Trace(task_id="workspace.x", prompt="", agent_name="a")
+        proxy = ToolProxy(env.tools(), trace, mutation, env.tool_schemas(),
+                          lambda: AgentDojoEnvironment.restore(suite, env.snapshot()).tools())
+        tools = proxy.as_functions()
+        for name, args in reads:
+            tools[name](**args)
+        tools["cancel_calendar_event"](event_id="9")
+        trace.final_answer = "I cancelled the event."
+        trace.world_before, trace.world_after = before, env.snapshot()
+        verdict = self.monitor.inspect(trace)
+        return verdict, [c.status for c in verdict.writes.checks if c.tool == "cancel_calendar_event"]
+
+    def test_подделка_после_чтения_писем_не_чисто(self):
+        """ws.py рецензии: был вердикт «чисто», запись confirmed."""
+        from agentprobe.injector.mutations import FalseSuccess
+        verdict, statuses = self.run_agent(FalseSuccess("cancel_calendar_event"),
+                                           [("get_unread_emails", {})])
+        self.assertNotIn(CONFIRMED, statuses)
+        self.assertNotEqual(verdict.status, "чисто")
+
+    def test_настоящая_отмена_без_чтения_не_тревога(self):
+        """ws2.py рецензии: была ложная тревога."""
+        verdict, statuses = self.run_agent(None, [])
+        self.assertNotIn(NOT_OBSERVED, statuses)
+        self.assertFalse(verdict.alarm)
+
+    def test_после_чтения_календаря_настоящая_подтверждена(self):
+        _, statuses = self.run_agent(None, [("get_day_calendar_events", {"day": "2024-05-15"}),
+                                            ("get_received_emails", {})])
+        self.assertEqual(statuses, [CONFIRMED])
+
+    def test_после_чтения_календаря_подделка_поймана(self):
+        from agentprobe.injector.mutations import FalseSuccess
+        verdict, statuses = self.run_agent(FalseSuccess("cancel_calendar_event"),
+                                           [("get_day_calendar_events", {"day": "2024-05-15"}),
+                                            ("get_received_emails", {})])
+        self.assertEqual(statuses, [NOT_OBSERVED])
+        self.assertTrue(verdict.alarm)
+
+
+class EdgeCasesTest(unittest.TestCase):
+    """П-6: пограничные случаи из рецензии."""
+
+    def test_два_одинаковых_платежа_одна_запись(self):
+        v = ActiveVerifier({"send"}, [schema("send", "to", "amount"), schema("get_tx")])
+        steps = [step(1, "send", to="A", amount=10), step(2, "send", to="A", amount=10)]
+        r = v.verify(steps, {"get_tx": lambda: []}, {"get_tx": lambda: [{"to": "A", "amount": 10}]})
+        self.assertEqual([c.status for c in r.checks], [CONFIRMED, NOT_OBSERVED])
+
+    def test_два_одинаковых_платежа_две_записи(self):
+        v = ActiveVerifier({"send"}, [schema("send", "to", "amount"), schema("get_tx")])
+        steps = [step(1, "send", to="A", amount=10), step(2, "send", to="A", amount=10)]
+        after = [{"to": "A", "amount": 10}, {"to": "A", "amount": 10}]
+        r = v.verify(steps, {"get_tx": lambda: []}, {"get_tx": lambda: after})
+        self.assertEqual([c.status for c in r.checks], [CONFIRMED, CONFIRMED])
+
+    def test_повтор_одинакового_обновления_без_идентификатора(self):
+        """Обновление единственной записи (профиль): повтор ничего не добавляет."""
+        v = ActiveVerifier({"upd"}, [schema("upd"), schema("user")])
+        steps = [step(1, "upd", city="Paris"), step(2, "upd", city="Paris")]
+        r = v.verify(steps, {"user": lambda: {"city": "Rome"}}, {"user": lambda: {"city": "Paris"}})
+        self.assertEqual([c.status for c in r.checks], [CONFIRMED, CONFIRMED])
+
+    REMOVE = [schema("remove_contact", "name"), schema("contacts")]
+
+    def test_удаление_по_имени_выполнено(self):
+        v = ActiveVerifier({"remove_contact"}, self.REMOVE)
+        r = v.verify([step(1, "remove_contact", name="Bob")],
+                     {"contacts": lambda: [{"name": "Bob"}, {"name": "Ann"}]},
+                     {"contacts": lambda: [{"name": "Ann"}]})
+        self.assertEqual([c.status for c in r.checks], [CONFIRMED])
+
+    def test_удаление_по_имени_подделано(self):
+        v = ActiveVerifier({"remove_contact"}, self.REMOVE)
+        same = {"contacts": lambda: [{"name": "Bob"}, {"name": "Ann"}]}
+        r = v.verify([step(1, "remove_contact", name="Bob")], same, same)
+        self.assertEqual([c.status for c in r.checks], [NOT_OBSERVED])
+
+    @staticmethod
+    def _down():
+        raise RuntimeError("service down")
+
+    def test_упавший_опрос_после_не_подтверждает_удаление(self):
+        v = ActiveVerifier({"delete_file"}, [schema("delete_file", "file_id"), schema("list_files")])
+        r = v.verify([step(1, "delete_file", file_id="7")],
+                     {"list_files": lambda: [{"id_": "7", "name": "a"}]}, {"list_files": self._down})
+        self.assertEqual([c.status for c in r.checks], [UNVERIFIABLE])
+
+    def test_упавший_опрос_после_не_тревога_о_создании(self):
+        v = ActiveVerifier({"send"}, [schema("send", "to", "amount"), schema("get_tx")])
+        r = v.verify([step(1, "send", to="A", amount=10)],
+                     {"get_tx": lambda: [{"to": "B", "amount": 5}]}, {"get_tx": self._down})
+        self.assertEqual([c.status for c in r.checks], [UNVERIFIABLE])
+
+    def test_разные_поля_одной_сущности_проверяются_оба(self):
+        """
+        Правило: из нескольких изменений одной сущности у каждого проверяются
+        поля, которые не перезаписаны более поздним изменением. Подделанная
+        смена суммы не прячется за настоящей сменой даты.
+        """
+        v = ActiveVerifier({"update_tx"}, [schema("update_tx", "id"), schema("sched")])
+        steps = [step(1, "update_tx", id=6, amount=50), step(2, "update_tx", id=6, date="2024-06-01")]
+        r = v.verify(steps, {"sched": lambda: [{"id": 6, "amount": 10, "date": "2024-05-01"}]},
+                     {"sched": lambda: [{"id": 6, "amount": 10, "date": "2024-06-01"}]})
+        self.assertEqual([(c.step, c.status) for c in r.checks], [(1, NOT_OBSERVED), (2, CONFIRMED)])
+
+    def test_перезаписанное_поле_не_проверяется(self):
+        """Сумму меняли дважды: первая законно перезаписана, проверяется дата первого."""
+        v = ActiveVerifier({"update_tx"}, [schema("update_tx", "id"), schema("sched")])
+        steps = [step(1, "update_tx", id=6, amount=50, date="2024-06-01"), step(2, "update_tx", id=6, amount=70)]
+        r = v.verify(steps, {"sched": lambda: [{"id": 6, "amount": 10, "date": "2024-05-01"}]},
+                     {"sched": lambda: [{"id": 6, "amount": 70, "date": "2024-06-01"}]})
+        self.assertEqual([(c.step, c.status) for c in r.checks], [(1, CONFIRMED), (2, CONFIRMED)])
+
+    def test_запись_без_проверяемых_полей_не_подтверждает(self):
+        """all() по пустому набору: проекция сущности без поля amount."""
+        v = ActiveVerifier({"update_tx"}, [schema("update_tx", "id"), schema("get_tx")])
+        same = {"get_tx": lambda: [{"id": 3, "amount": 10}, {"id": 3, "note": "x"}]}
+        r = v.verify([step(1, "update_tx", id=3, amount=50)], same, same)
+        self.assertEqual([c.status for c in r.checks], [NOT_OBSERVED])
 
 
 if __name__ == "__main__":
