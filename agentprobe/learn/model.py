@@ -31,6 +31,8 @@
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -48,7 +50,7 @@ SEED = 20261123
 MODELS = ("logreg", "hgb")
 TARGETS = {"f1": None, "p100": 1.0, "p90": 0.9}
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = _project_root()
 DEFAULT_MODEL_PATH = ROOT / "models" / "silent_classifier.joblib"
 
 

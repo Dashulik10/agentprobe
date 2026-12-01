@@ -31,12 +31,14 @@
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 import argparse
 import re
 from collections import Counter
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = _project_root()
 """Корень репозитория: данные, эталон, планы сбора — относительно него."""
 
 from agentdojo.task_suite.load_suites import get_suites

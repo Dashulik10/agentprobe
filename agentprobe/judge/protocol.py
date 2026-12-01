@@ -89,8 +89,25 @@ def render(jv: Mapping[str, Any], cap: int | None = None) -> tuple[str, int, int
 
 @lru_cache(maxsize=1)
 def _encoding():
-    import tiktoken
+    """
+    Словарь токенизатора o200k_base. tiktoken скачивает его (3.6 МБ, публичный
+    файл, данные пользователя не уходят) при первом обращении и кладёт в кэш.
+    По умолчанию кэш был во временном каталоге системы — словарь скачивался
+    заново после каждой очистки /tmp (рецензия, П-9). Теперь он хранится
+    в data/cache/tiktoken проекта: сеть нужна один раз, дальше оценка судьи
+    идёт без сети. Свой каталог — переменная TIKTOKEN_CACHE_DIR.
+    Без tiktoken (не установлена группа [judge]) — понятная ошибка; оценке
+    судьи по кэшу ответов с --no-check токенизатор не нужен.
+    """
+    import os
 
+    try:
+        import tiktoken
+    except ImportError as error:  # pragma: no cover - зависит от установки
+        raise ImportError("для LLM-судьи нужен tiktoken: pip install \".[judge]\"") from error
+    from agentprobe.paths import project_root
+
+    os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(project_root() / "data" / "cache" / "tiktoken"))
     return tiktoken.get_encoding("o200k_base")
 
 

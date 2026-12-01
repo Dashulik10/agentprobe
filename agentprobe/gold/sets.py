@@ -30,9 +30,11 @@ slack/workspace). Скрипты оценки брали «весь текущи
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = _project_root()
 SETS_DIR = ROOT / "docs" / "gold_sets"
 
 #: Список эталона по умолчанию для документов, посчитанных до пополнения 28.11.

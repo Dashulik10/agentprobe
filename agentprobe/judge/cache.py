@@ -12,13 +12,15 @@
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = _project_root()
 CACHE_DIR = ROOT / "data" / "judge"
 
 OK = "ok"

@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 import hashlib
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -92,7 +94,7 @@ def assignments(rows: Sequence[Mapping[str, Any]], overlap: Sequence[Mapping[str
 #: того дня со снимками — 451 протокол banking/slack/workspace. После заморозки
 #: эталон пополнялся (travel, очередь 3); без списка выборка молча росла бы
 #: вместе с ним — так и случилось 26–27.11, см. docs/JUDGE.md.
-EVAL_SET = Path(__file__).resolve().parent.parent.parent / "docs" / "judge_eval_set.tsv"
+EVAL_SET = _project_root() / "docs" / "judge_eval_set.tsv"
 
 
 def frozen_keys(path: Path = EVAL_SET) -> dict[str, str]:

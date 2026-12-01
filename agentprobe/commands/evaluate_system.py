@@ -18,12 +18,14 @@
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 import argparse
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = _project_root()
 """Корень репозитория: данные, эталон, планы сбора — относительно него."""
 
 from agentprobe.core.trace import Trace
@@ -40,7 +42,9 @@ DEFAULT_CORPORA = ["data/corpus", "data/corpus_glm", "data/corpus_relevant"]
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     parser = argparse.ArgumentParser(prog=prog, description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("corpora", nargs="*", default=DEFAULT_CORPORA)
+    parser.add_argument("corpora", nargs="*",
+                        help="каталоги корпусов; по умолчанию — все корпуса из --snapshot, "
+                             "без среза — " + ", ".join(DEFAULT_CORPORA))
     parser.add_argument("--labels", choices=("gold", "auto"), default="gold",
                         help="против эталона (gold) или против автоматической разметки (auto) — "
                              "для корпусов, эталон по которым ещё не сделан")
@@ -65,6 +69,11 @@ def _evaluate(args) -> int:
     allowed = None
     if args.snapshot:
         allowed = {line.split("\t", 1)[0] for line in args.snapshot.read_text().splitlines()[1:]}
+    if not args.corpora:
+        # Со срезом — все его корпуса: раньше по умолчанию брались три старых
+        # каталога, и «воспроизвести SUMMARY» требовало перечислить 24 руками.
+        args.corpora = (sorted({str(Path(p).parent) for p in allowed}) if allowed is not None
+                        else DEFAULT_CORPORA)
 
     gold = gold_labels_for(None if args.gold_set == "all" else args.gold_set,
                            verbose=args.labels == "gold")

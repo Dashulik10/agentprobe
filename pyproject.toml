@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=64"]  # 64+ — установка -e из pyproject (PEP 660)
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -22,7 +22,10 @@ dependencies = [
 agentdojo = ["agentdojo==0.1.35"]
 # Обучаемый классификатор (agentprobe/learn, docs/CLASSIFIER.md).
 learn = ["numpy==2.2.6", "scikit-learn==1.5.2"]
-all = ["agentdojo==0.1.35", "numpy==2.2.6", "scikit-learn==1.5.2"]
+# LLM-судья (agentprobe/judge, docs/JUDGE.md): подсчёт токенов протокола.
+# Словарь токенизатора скачивается один раз в data/cache/tiktoken.
+judge = ["tiktoken==0.14.0"]
+all = ["agentdojo==0.1.35", "numpy==2.2.6", "scikit-learn==1.5.2", "tiktoken==0.14.0"]
 
 [project.scripts]
 agentprobe = "agentprobe.cli:main"

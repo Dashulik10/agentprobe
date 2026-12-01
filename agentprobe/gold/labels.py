@@ -22,12 +22,14 @@
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 from pathlib import Path
 
 from agentprobe.gold.questionnaire import AGENT_ERROR, UNCLEAR
 from agentprobe.gold.store import AnnotationStore
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = _project_root()
 
 DEFAULT_SOURCES = (
     ROOT / "data" / "gold" / "annotations.jsonl",       # человек

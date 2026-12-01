@@ -60,6 +60,8 @@
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 import hashlib
 import json
 import re
@@ -228,7 +230,7 @@ def extract_features(view: Mapping[str, Any], verdict) -> dict[str, float]:
 # Таблица признаков по срезу корпуса — с кэшем
 # ----------------------------------------------------------------------
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = _project_root()
 DEFAULT_SNAPSHOT = ROOT / "docs" / "snapshot-2026-11-23.tsv"
 CACHE_DIR = ROOT / "data" / "features"
 

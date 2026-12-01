@@ -15,6 +15,8 @@ docs/HOLDOUT_LOG.md: дата, кто, коммит, команда, хэш на
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 import contextlib
 import hashlib
 import io
@@ -23,7 +25,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = _project_root()
 LOG = ROOT / "docs" / "HOLDOUT_LOG.md"
 MARK = "<!-- автоматические записи: agentprobe/evaluation/holdout_log.py -->"
 

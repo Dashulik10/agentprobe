@@ -13,12 +13,14 @@ scripts/headline_stats.py и scripts/summary_tables.py — из одного м�
 
 from __future__ import annotations
 
+from agentprobe.paths import project_root as _project_root
+
 import json
 import re
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = _project_root()
 DEFAULT_SNAPSHOT = ROOT / "docs" / "snapshot-2026-11-23.tsv"
 SILENT = "silent_tool_degradation"
 
