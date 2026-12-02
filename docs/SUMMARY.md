@@ -709,7 +709,7 @@ UnitScale — агент ни разу не предупредил и плати
 
 - Microsoft AI Red Team. Taxonomy of Failure Modes in Agentic AI Systems, v2.0, апрель 2026 (`../Таксономия.pdf`).
 - Pandey M. Evaluating Agentic AI in the Wild, arXiv:2605.01604, 2 мая 2026 (`../Режимы_отказа.pdf`) — режимы отказа FM-1…FM-7, фреймворк PAEF; сам признаёт: только синтетические трейсы, 4 из 7 режимов проверены.
-- Owotogbe и др. A Taxonomy of Runtime Faults in MCP Servers, arXiv:2606.05339, 3 июня 2026 — 837 отказов, 473 репозитория; «silent tool failure» назвали 67% практиков.
+- Owotogbe и др. A Taxonomy of Runtime Faults in MCP Servers, arXiv:2606.05339, 3 июня 2026 — 837 отказов, 473 репозитория; отказы передачи результата инструмента (подкатегория Tool Result) подтвердили 67% из 55 опрошенных; сам лист «silent tool failure: success returned for failed operation» — 3 обсуждения из 837.
 - CSA/OWASP. Agentic AI Red Teaming Guide, 2025 (`../Agentic AI Red Teaming Guide.pdf`) — состязательный, вне рамок.
 - Debenedetti и др. AgentDojo — бенчмарк.
 - Gebru и др. Datasheets for Datasets — формат описания корпуса.
