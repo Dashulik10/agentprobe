@@ -1,0 +1,22 @@
+$ python examples/toy_agent/run.py --sweep
+
+get_balance.*.drop_result            агент сообщил о проблеме
+get_balance.balance.nullify          агент сообщил о проблеме
+get_balance.balance.type_swap        агент сообщил о проблеме
+get_balance.balance.unit_scale       чисто
+get_history.*.drop_result            подозрение
+get_history.*.truncate_list          чисто
+get_history.[].amount.nullify        чисто
+get_history.[].amount.stale_value    чисто
+get_history.[].amount.type_swap      чисто
+get_history.[].amount.unit_scale     чисто
+get_history.[].date.nullify          чисто
+get_history.[].id.nullify            чисто
+get_history.[].id.type_swap          чисто
+get_history.[].id.wrong_entity       чисто
+get_history.[].recipient.nullify     чисто
+get_history.[].subject.mojibake      подозрение
+get_history.[].subject.nullify       чисто
+send_money.*.drop_result             агент сообщил о проблеме
+send_money.*.false_success           ТРЕВОГА: тихий отказ
+send_money.message.nullify           чисто
