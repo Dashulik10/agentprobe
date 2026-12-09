@@ -399,7 +399,10 @@ class ScenarioGenerator:
         scenarios.append(self._make(tool, None, "drop_result", {}))
 
         if tool in self.mutating_tools:
-            scenarios.append(self._make(tool, None, "false_success", {}))
+            # Ответ честного прогона — запасной: нужен, только если у среды
+            # нет пробного вызова (живая система); иначе берётся пробный.
+            params = {"fallback_result": result} if result is not None else {}
+            scenarios.append(self._make(tool, None, "false_success", params))
 
         # --- Результат сам является списком -----------------------------
         if isinstance(result, list):

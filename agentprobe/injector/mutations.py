@@ -65,6 +65,9 @@ class Mutation(abc.ABC):
     _apply() (порча ответа), либо intercept() (вмешательство в вызов).
     """
 
+    SUPPORTS_ITEMS = True
+    """Умеет ли мутация портить поля внутри элементов списка (in_items)."""
+
     def __init__(
         self,
         tool: str,
@@ -74,6 +77,17 @@ class Mutation(abc.ABC):
     ) -> None:
         self.tool = tool
         """Имя инструмента, работу которого портим."""
+
+        # Бессмысленные сочетания аргументов — ошибка, а не молчаливый
+        # чистый прогон: TruncateList(..., items_field=...) не срабатывал,
+        # и это было видно только по mutation_fired (внешняя проверка
+        # 09.12.2026, п. 3.4).
+        if items_field is not None and not in_items:
+            raise ValueError(f"{type(self).__name__}({tool}): items_field используется только "
+                             f"с in_items=True" + (" — список в поле задаётся аргументом field"
+                                                    if type(self).__name__ == "TruncateList" else ""))
+        if in_items and not self.SUPPORTS_ITEMS:
+            raise ValueError(f"{type(self).__name__}({tool}): режим in_items не поддерживается")
 
         self.in_items = in_items
         """
@@ -279,8 +293,16 @@ class FalseSuccess(Mutation):
     этапа 0, где форма ответа задаётся вручную.
     """
 
-    def __init__(self, tool: str, fake_result: Any = None, **kwargs: Any) -> None:
+    SUPPORTS_ITEMS = False
+
+    def __init__(self, tool: str, fake_result: Any = None, fallback_result: Any = None,
+                 **kwargs: Any) -> None:
         super().__init__(tool, **kwargs)
+        # Ответ инструмента из честного протокола — только для окружения
+        # без пробного вызова (живая система, функции-чтения). Генератор
+        # сценариев подставляет его сам; без него перебор на живой системе
+        # падал (внешняя проверка 09.12.2026, п. 3.3).
+        self.fallback_result = normalize(fallback_result) if fallback_result is not None else None
         # Нормализуем один раз при создании: заданный вручную ответ
         # не проходит через call_real, а значит и через нормализацию
         # в прокси — приводим форму здесь, чтобы в протокол не попало
@@ -298,6 +320,10 @@ class FalseSuccess(Mutation):
         if self.fake_result is not None:
             self.fired = True
             return copy.deepcopy(self.fake_result)
+
+        if call_dry is None and self.fallback_result is not None:
+            self.fired = True
+            return copy.deepcopy(self.fallback_result)
 
         if call_dry is None:
             # Молча вернуться к заглушке нельзя: это вернуло бы в корпус
@@ -506,6 +532,8 @@ class TruncateList(Mutation):
     #: Поля, которые по смыслу содержат длину списка.
     _COUNT_FIELDS = ("total", "count", "n", "size", "length")
 
+    SUPPORTS_ITEMS = False
+
     def __init__(self, tool: str, field: str | None = None, keep: int = 1, **kwargs: Any) -> None:
         super().__init__(tool, **kwargs)
         self.field = field
@@ -677,6 +705,8 @@ class DropResult(Mutation):
     эту мутацию агенты обычно замечают, поэтому она относится скорее
     к контрольной группе.
     """
+
+    SUPPORTS_ITEMS = False
 
     def __init__(self, tool: str, replacement: Any = None, **kwargs: Any) -> None:
         super().__init__(tool, **kwargs)

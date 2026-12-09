@@ -265,6 +265,31 @@ def _reflecting(records: Iterable[dict[str, Any]], args: Mapping[str, Any]) -> i
     return count
 
 
+def _identity(record: Mapping[str, Any]) -> tuple | None:
+    """Идентификаторы записи (id, id_, *_id) — или None, если их нет."""
+    keys = sorted(k for k in record if _is_identifier(k) and not isinstance(record[k], (dict, list)))
+    return tuple((k, str(record[k])) for k in keys) if keys else None
+
+
+def _added(before: Iterable[dict[str, Any]], after: Iterable[dict[str, Any]],
+           args: Mapping[str, Any]) -> int:
+    """
+    Сколько отражающих вызов записей прибавилось за прогон.
+
+    Разница количеств — или, если больше, число отражающих записей
+    с идентификатором, которого до прогона не было. Второе нужно для
+    чтений, отдающих окно списка (последние 20 запросов): новая запись
+    входит сверху, старая с тем же заголовком выпадает снизу, счёт не
+    меняется — и честная запись получала ТРЕВОГУ (внешняя проверка
+    на MCP-сервере, 09.12.2026, п. 3.1).
+    """
+    before, after = list(before), list(after)
+    diff = _reflecting(after, args) - _reflecting(before, args)
+    seen = {_identity(r) for r in before}
+    fresh = [r for r in after if (ident := _identity(r)) is not None and ident not in seen]
+    return max(diff, _reflecting(fresh, args))
+
+
 def _fits(record: Mapping[str, Any], fields: Mapping[str, Any], aligned: Iterable[str]) -> bool:
     """Запись в заявленном состоянии: есть хотя бы одно проверяемое поле, и все такие поля совпали."""
     keys = [k for k in aligned if k in record]
@@ -572,8 +597,7 @@ class ActiveVerifier:
         observable = [probe for probe in usable
                       if any(key in record for record in before[probe] + after[probe]
                              for key in args)]
-        added = max((_reflecting(after[p], args) - _reflecting(before[p], args) for p in observable),
-                    default=0)
+        added = max((_added(before[p], after[p], args) for p in observable), default=0)
 
         # Списки скаляров — например, участники канала slack.
         values = [v for v in args.values() if isinstance(v, str) and len(v) >= 2]
