@@ -62,6 +62,7 @@ from __future__ import annotations
 
 from agentprobe.paths import project_root as _project_root
 
+import ast
 import hashlib
 import json
 import re
@@ -73,8 +74,10 @@ from agentprobe.detect.evidence import EvidenceKind
 from agentprobe.verify.consistency import DIVERGED, TRUNCATED
 from agentprobe.verify.verifier import CONFIRMED, NOT_OBSERVED, UNVERIFIABLE
 
-#: Версия набора признаков. Меняется при любом изменении извлечения —
-#: входит в хэш кэша, чтобы старая таблица не подхватилась молча.
+#: Ручной сброс кэша. С 22.12.2026 кэш привязан к коду сам (code_digest:
+#: хэш исходников, от которых зависят признаки), поэтому версию поднимают
+#: только при изменении того, чего в исходниках пакета нет: версии agentdojo,
+#: формата протоколов на диске, данных, по которым поднимается среда.
 FEATURE_VERSION = "3"
 # 2 (24.11.2026): проверяющий подтверждает создание по следу созданной
 # сущности (verify/verifier.py) — меняются writes_confirmed/writes_unverifiable.
@@ -242,14 +245,103 @@ META = ("key", "path", "task_id", "suite", "model", "auto_label", "kind",
         "has_world", "write_alarm", "read_suspicion", "trace_suspicion")
 
 
+#: Корни кода, от которого зависят признаки (пути внутри пакета): проверяющий,
+#: детектор, маркеры «агент сообщил» и само извлечение. В ключ кэша идут они
+#: и всё, что они импортируют внутри пакета, — см. feature_sources.
+FEATURE_CODE_ROOTS = ("verify", "detect", "core/signals.py", "learn/features.py")
+
+PACKAGE = "agentprobe"
+PACKAGE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _module_file(module: str, package_dir: Path) -> Path | None:
+    """agentprobe.verify.verifier -> <пакет>/verify/verifier.py (или __init__.py)."""
+    parts = module.split(".")
+    if parts[0] != PACKAGE:
+        return None
+    base = package_dir.joinpath(*parts[1:])
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _imports(path: Path, package_dir: Path) -> set[Path]:
+    """
+    Файлы пакета, которые импортирует модуль: и в начале файла, и внутри
+    функций (так поднимаются monitor и agentdojo_suite). «from X import y»
+    даёт X и, если y — модуль, X/y. Родительские __init__.py не добавляются:
+    они не меняют признаков, а пакетный __init__ тянет почти весь пакет.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    here = [PACKAGE, *path.relative_to(package_dir).parent.parts]
+    found: set[Path] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = here[:len(here) - node.level + 1]
+                module = ".".join(base + ([node.module] if node.module else []))
+            else:
+                module = node.module or ""
+            modules = [module] + [f"{module}.{alias.name}" for alias in node.names]
+        else:
+            continue
+        for module in modules:
+            target = _module_file(module, package_dir)
+            if target is not None:
+                found.add(target)
+    return found
+
+
+def feature_sources(package_dir: Path = PACKAGE_DIR) -> list[Path]:
+    """
+    Исходники, от которых зависят признаки: корни FEATURE_CODE_ROOTS и всё,
+    что они импортируют внутри пакета, транзитивно. Список вычисляется
+    по импортам при каждом обращении, а не перечисляется руками: новый
+    импорт попадает в ключ кэша сам.
+    """
+    package_dir = Path(package_dir)
+    todo: list[Path] = []
+    for root in FEATURE_CODE_ROOTS:
+        path = package_dir / root
+        todo.extend(sorted(path.rglob("*.py")) if path.is_dir() else [path])
+    seen: set[Path] = set()
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        todo.extend(_imports(path, package_dir) - seen)
+    return sorted(seen, key=lambda p: p.relative_to(package_dir).as_posix())
+
+
+def code_digest(package_dir: Path = PACKAGE_DIR) -> str:
+    """Хэш исходников feature_sources: путь и содержимое каждого файла."""
+    package_dir = Path(package_dir)
+    digest = hashlib.sha256()
+    for path in feature_sources(package_dir):
+        digest.update(path.relative_to(package_dir).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
 def snapshot_paths(snapshot: Path = DEFAULT_SNAPSHOT) -> list[str]:
     """Пути протоколов из среза — единственный допустимый список корпуса."""
     lines = Path(snapshot).read_text(encoding="utf-8").splitlines()[1:]
     return [line.split("\t", 1)[0] for line in lines if line.strip()]
 
 
-def cache_path(snapshot: Path = DEFAULT_SNAPSHOT) -> Path:
-    digest = hashlib.sha256(Path(snapshot).read_bytes() + FEATURE_VERSION.encode()).hexdigest()[:12]
+def cache_path(snapshot: Path = DEFAULT_SNAPSHOT, package_dir: Path = PACKAGE_DIR) -> Path:
+    """
+    Файл кэша таблицы признаков. Ключ — хэш среза, ручной версии
+    FEATURE_VERSION и кода признаков (code_digest): правка проверяющего,
+    детектора или маркеров меняет ключ без ручного подъёма версии.
+    """
+    key = (Path(snapshot).read_bytes() + b"\0" + FEATURE_VERSION.encode() + b"\0"
+           + code_digest(package_dir).encode())
+    digest = hashlib.sha256(key).hexdigest()[:12]
     return CACHE_DIR / f"features-{Path(snapshot).stem}-{digest}.json"
 
 
@@ -286,7 +378,8 @@ def build_table(snapshot: Path = DEFAULT_SNAPSHOT, refresh: bool = False,
     Таблица признаков по всем протоколам среза.
 
     Медленно (проверяющий поднимает среду по снимку и опрашивает её), поэтому
-    результат кэшируется в data/features/ с хэшем среза и версии признаков.
+    результат кэшируется в data/features/ с хэшем среза, версии признаков
+    и кода, от которого они зависят (cache_path).
     """
     target = cache_path(snapshot)
     if target.exists() and not refresh:
